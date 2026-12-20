@@ -676,7 +676,7 @@ static void probe_ahb_and_dmabuf_import(int kbase_fd)
 	}
 }
 
-int main(void)
+int kbase_probe_run(void)
 {
 	long page_size = sysconf(_SC_PAGESIZE);
 	if (page_size <= 0)
@@ -690,6 +690,7 @@ int main(void)
 	if (fd < 0) {
 		printf("  open(\"/dev/mali0\", O_RDWR) FAILED: %d (%s)\n", errno, strerror(errno));
 		probe_ahb_and_dmabuf_import(-1);
+		fflush(stdout);
 		return 1;
 	}
 	printf("  open(\"/dev/mali0\", O_RDWR)       = OK (fd=%d)\n", fd);
@@ -705,6 +706,7 @@ int main(void)
 			       vc_jm.major, vc_jm.minor);
 		}
 		close(fd);
+		fflush(stdout);
 		return 1;
 	}
 
@@ -714,6 +716,7 @@ int main(void)
 	} else {
 		printf("  SET_FLAGS (0)                    = FAILED (%d: %s)\n", errno, strerror(errno));
 		close(fd);
+		fflush(stdout);
 		return 1;
 	}
 
@@ -737,5 +740,13 @@ int main(void)
 	printf("\n================================================================\n");
 	printf("  PROBE COMPLETE — share this output to unlock Phase 2!\n");
 	printf("================================================================\n");
+	fflush(stdout);
 	return 0;
 }
+
+#ifndef KBASE_PROBE_NO_MAIN
+int main(void)
+{
+	return kbase_probe_run();
+}
+#endif

@@ -40,8 +40,10 @@ jobs:
       - name: Validate ELF and package Adrenotools ZIP
         run: ./scripts/package-adrenotools.sh --profile poco-x8-pro-g720
 
-      - name: Build kbase-probe (aarch64 Android)
-        run: ./tools/kbase-probe/build.sh
+      - name: Build kbase-probe CLI and Android APK (aarch64)
+        run: |
+          ./tools/kbase-probe/build.sh
+          ./tools/kbase-probe/android-app/build-apk.sh
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -52,3 +54,5 @@ jobs:
             dist/poco-x8-pro-g720/*.sha256
             dist/poco-x8-pro-g720/PROVENANCE.txt
             dist/kbase-probe/kbase-probe
+            dist/kbase-probe/*.apk
+            dist/kbase-probe/*.sha256

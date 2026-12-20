@@ -18,6 +18,17 @@ Ferramenta leve e **não-destrutiva** em C para coletar o fingerprint exato do *
 
 ## Como compilar e executar
 
+### Opção A — APK Android (sem precisar de PC, testa permissões reais de `untrusted_app`)
+
+```bash
+# Compilar e assinar o APK (alinhamento 16 KB, arm64-v8a)
+./tools/kbase-probe/android-app/build-apk.sh
+```
+
+Instale `dist/kbase-probe/panvk-g720-probe-v0.1.0.apk` no **POCO X8 Pro**, abra o app **PANVK-G720 Probe** e toque em **Copiar** ou **Compartilhar** para enviar o relatório completo.
+
+### Opção B — Binário CLI via ADB (sem root)
+
 ```bash
 # 1. Compilar para Android aarch64
 ./tools/kbase-probe/build.sh
