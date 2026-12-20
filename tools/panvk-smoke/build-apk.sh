@@ -89,15 +89,15 @@ javac --release 11 \
   --output "${STAGE}/dex" \
   "${STAGE}/classes/dev/panvkg720/smoke/"*.class
 
-# 5. Assemble APK with uncompressed (-0) 16 KB-aligned .so files
+# 5. Assemble APK (extractNativeLibs=true compresses .so ~4.5x while keeping 16 KB ELF PT_LOAD on disk)
 cp -f "${STAGE}/base.apk" "${STAGE}/unsigned.apk"
 (cd "${STAGE}/dex" && zip -q -u "${STAGE}/unsigned.apk" classes.dex)
-(cd "${STAGE}" && zip -q -0 -u "${STAGE}/unsigned.apk" \
+(cd "${STAGE}" && zip -q -9 -u "${STAGE}/unsigned.apk" \
   lib/arm64-v8a/libpanvk_smoke_jni.so \
   lib/arm64-v8a/libvulkan_panfrost.so)
 
-# 6. Zipalign with 16 KB page alignment
-"${ZIPALIGN}" -P 16 -f 4 "${STAGE}/unsigned.apk" "${STAGE}/aligned.apk"
+# 6. Zipalign APK
+"${ZIPALIGN}" -f 4 "${STAGE}/unsigned.apk" "${STAGE}/aligned.apk"
 
 # 7. Sign APK
 KEYSTORE="${CACHE_DIR}/panvk-g720-debug.keystore"
