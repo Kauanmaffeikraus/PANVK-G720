@@ -1,0 +1,22 @@
+[constants]
+ndk_path = '@NDK_PATH@'
+toolchain_bin = ndk_path / 'toolchains/llvm/prebuilt/linux-x86_64/bin'
+
+[binaries]
+ar = toolchain_bin / 'llvm-ar'
+c = toolchain_bin / 'aarch64-linux-android@API_LEVEL@-clang'
+cpp = [toolchain_bin / 'aarch64-linux-android@API_LEVEL@-clang++', '-fno-exceptions', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '--start-no-unused-arguments', '-static-libstdc++', '--end-no-unused-arguments']
+c_ld = 'lld'
+cpp_ld = 'lld'
+strip = toolchain_bin / 'llvm-strip'
+pkg-config = '/usr/bin/false'
+
+[built-in options]
+c_link_args = ['-Wl,-z,max-page-size=16384', '-Wl,--build-id=sha1']
+cpp_link_args = ['-Wl,-z,max-page-size=16384', '-Wl,--build-id=sha1']
+
+[host_machine]
+system = 'android'
+cpu_family = 'aarch64'
+cpu = 'armv8'
+endian = 'little'

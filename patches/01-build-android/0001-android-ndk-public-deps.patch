@@ -1,0 +1,132 @@
+From: PANVK-G720 <dev@panvk-g720.local>
+Subject: [PATCH] android: link only public NDK libraries and use Linux sync_file on API >= 30
+
+Purpose: Ensure libvulkan_panfrost.so loads cleanly inside stock Android 15/16
+untrusted_app linker namespaces (Adrenotools / console emulators):
+- Replace shared libhardware.so stub with a hidden static dlopen() shim so
+  DT_NEEDED never pulls in private vendor libhardware.so.
+- Link real Android NDK public libraries (liblog, libnativewindow, libandroid)
+  so AHardwareBuffer_getNativeHandle and versioned symbols resolve directly
+  against API 35 sysroot at link time.
+- Use standard Linux sync_file poll()/SYNC_IOC_* helpers on Android API >= 30
+  to avoid referencing non-NDK sync_wait from libsync.so (and fix poll_start
+  nsec delta typo).
+
+Mesa-base: 26.3.2 (959338a325)
+License: MIT
+---
+diff --git a/src/android_stub/hardware_stub.cpp b/src/android_stub/hardware_stub.cpp
+index 4cb973f..cc95471 100644
+--- a/src/android_stub/hardware_stub.cpp
++++ b/src/android_stub/hardware_stub.cpp
+@@ -1,10 +1,24 @@
++#include <dlfcn.h>
++#include <errno.h>
+ #include <hardware/hardware.h>
+ 
+ extern "C" {
+ 
+ int hw_get_module(const char *id, const struct hw_module_t **module)
+ {
+-   return 0;
++   typedef int (*hw_get_module_fn)(const char *, const struct hw_module_t **);
++   static hw_get_module_fn fn = nullptr;
++   static bool resolved = false;
++
++   if (!resolved) {
++      resolved = true;
++      void *handle = dlopen("libhardware.so", RTLD_LAZY | RTLD_LOCAL);
++      if (handle)
++         fn = reinterpret_cast<hw_get_module_fn>(dlsym(handle, "hw_get_module"));
++   }
++   if (!fn)
++      return -ENOENT;
++   return fn(id, module);
+ }
+ 
+ }
+diff --git a/src/android_stub/meson.build b/src/android_stub/meson.build
+index 0e3f27b..df1d9f7 100644
+--- a/src/android_stub/meson.build
++++ b/src/android_stub/meson.build
+@@ -1,21 +1,43 @@
+ if with_android_stub
+-  stub_libs = []
+-  lib_names = ['hardware', 'log', 'nativewindow', 'sync']
+-
+-  if with_libbacktrace
+-    lib_names += ['backtrace']
+-  endif
+-
+-  foreach lib : lib_names
+-    stub_libs += shared_library(
+-      lib,
+-      files(lib + '_stub.cpp'),
++  if host_machine.system() == 'android'
++    libandroid_hardware_shim = static_library(
++      'android_hardware_shim',
++      files('hardware_stub.cpp'),
+       include_directories : inc_include,
++      dependencies : [dep_dl],
++      gnu_symbol_visibility : 'hidden',
+       install : false,
+     )
+-  endforeach
+ 
+-  dep_android = declare_dependency(
+-    link_with : stub_libs,
+-  )
++    ndk_android_deps = [
++      cc.find_library('log'),
++      cc.find_library('nativewindow'),
++      cc.find_library('android'),
++    ]
++
++    dep_android = declare_dependency(
++      link_with : [libandroid_hardware_shim],
++      dependencies : ndk_android_deps,
++    )
++  else
++    stub_libs = []
++    lib_names = ['hardware', 'log', 'nativewindow', 'sync']
++
++    if with_libbacktrace
++      lib_names += ['backtrace']
++    endif
++
++    foreach lib : lib_names
++      stub_libs += shared_library(
++        lib,
++        files(lib + '_stub.cpp'),
++        include_directories : inc_include,
++        install : false,
++      )
++    endforeach
++
++    dep_android = declare_dependency(
++      link_with : stub_libs,
++    )
++  endif
+ endif
+diff --git a/src/util/libsync.h b/src/util/libsync.h
+index b22b75a..a8f8cfa 100644
+--- a/src/util/libsync.h
++++ b/src/util/libsync.h
+@@ -47,7 +47,7 @@
+ extern "C" {
+ #endif
+ 
+-#if DETECT_OS_ANDROID
++#if DETECT_OS_ANDROID && (!defined(ANDROID_API_LEVEL) || ANDROID_API_LEVEL < 30)
+ /* On Android, rely on the system's libsync instead of rolling our own
+  * sync_wait() and sync_merge().  This gives us compatibility with pre-4.7
+  * Android kernels.
+@@ -142,7 +142,7 @@ static inline int sync_wait(int fd, int timeout)
+ 			return -1;
+ 		}
+ 		timeout -= (poll_end.tv_sec - poll_start.tv_sec) * 1000 +
+-			(poll_end.tv_nsec - poll_end.tv_nsec) / 1000000;
++			(poll_end.tv_nsec - poll_start.tv_nsec) / 1000000;
+ 	} while (ret == -1 && (errno == EINTR || errno == EAGAIN));
+ 
+ 	return ret;

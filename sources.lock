@@ -1,0 +1,10 @@
+# Pinned upstream sources and toolchain versions for reproducible builds.
+# Do not point to moving branches; update commits intentionally with verification.
+
+MESA_REPO="https://gitlab.freedesktop.org/mesa/mesa.git"
+MESA_REF="mesa-26.3.2"
+MESA_COMMIT="959338a325b2ef29977b68cd67fd34df39a97093"
+
+ANDROID_NDK_VERSION="r29"
+ANDROID_NDK_URL="https://dl.google.com/android/repository/android-ndk-r29-linux.zip"
+ANDROID_NDK_SHA256="4abbbcdc842f3d4879206e9695d52709603e52dd68d3c1fff04b3b5e7a308ecf"

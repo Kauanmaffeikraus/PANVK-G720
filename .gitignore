@@ -1,0 +1,30 @@
+# Working directories and build artifacts
+.work/
+build/
+dist/
+out/
+*.o
+*.a
+*.so
+*.so.*
+*.zip
+*.tar.gz
+*.tar.zst
+*.apk
+*.idsig
+*.keystore
+!tools/kbase-probe/android-app/*.keystore
+
+# Toolchain caches
+.cache/
+android-ndk-*/
+
+# Editor and OS files
+.DS_Store
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+__pycache__/
+*.pyc

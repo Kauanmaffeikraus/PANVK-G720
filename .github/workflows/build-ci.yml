@@ -1,0 +1,54 @@
+name: PANVK-G720 Android CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-android-g720:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache Android NDK and Host Compilers
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/panvk-g720
+            .work/host-tools
+          key: panvk-g720-toolchain-${{ hashFiles('sources.lock', 'scripts/setup-env.sh', 'scripts/build-host-tools.sh') }}
+
+      - name: Setup build environment and Android NDK
+        run: ./scripts/setup-env.sh
+
+      - name: Fetch pinned Mesa and check patch series
+        run: |
+          ./scripts/fetch-mesa.sh
+          ./scripts/apply-patches.sh --profile poco-x8-pro-g720 --check
+          ./scripts/apply-patches.sh --profile poco-x8-pro-g720
+
+      - name: Build host offline compilers
+        run: ./scripts/build-host-tools.sh
+
+      - name: Cross-build Android PanVK (aarch64)
+        run: ./scripts/build-android.sh --profile poco-x8-pro-g720
+
+      - name: Validate ELF and package Adrenotools ZIP
+        run: ./scripts/package-adrenotools.sh --profile poco-x8-pro-g720
+
+      - name: Build kbase-probe (aarch64 Android)
+        run: ./tools/kbase-probe/build.sh
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: panvk-g720-poco-x8-pro
+          path: |
+            dist/poco-x8-pro-g720/*.zip
+            dist/poco-x8-pro-g720/*.sha256
+            dist/poco-x8-pro-g720/PROVENANCE.txt
+            dist/kbase-probe/kbase-probe
