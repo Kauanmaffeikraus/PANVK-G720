@@ -1,0 +1,870 @@
+From d9c7e4cd34888dfdadf353226fad15f5169e7189 Mon Sep 17 00:00:00 2001
+From: PANVK-G720 <panvk-g720@local>
+Date: Sun, 20 Dec 2026 23:52:48 +0000
+Subject: [PATCH] panvk: add Mali kbase device discovery, per-device open,
+ AUTO_VA, and CSF CSG/tiler setup
+
+---
+ src/panfrost/vulkan/csf/panvk_queue.h         |   1 +
+ src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c  | 331 +++++++++++++-----
+ src/panfrost/vulkan/panvk_device_memory.c     |   6 +-
+ src/panfrost/vulkan/panvk_host_copy.c         |   2 +-
+ src/panfrost/vulkan/panvk_image.c             |   2 +-
+ src/panfrost/vulkan/panvk_instance.c          |  44 +++
+ src/panfrost/vulkan/panvk_physical_device.c   |  55 ++-
+ src/panfrost/vulkan/panvk_physical_device.h   |  10 +
+ src/panfrost/vulkan/panvk_priv_bo.c           |   4 +-
+ src/panfrost/vulkan/panvk_vX_device.c         |  23 +-
+ .../vulkan/panvk_vX_physical_device.c         |  13 +-
+ 11 files changed, 373 insertions(+), 118 deletions(-)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_queue.h b/src/panfrost/vulkan/csf/panvk_queue.h
+index 05c0810..23a8e08 100644
+--- a/src/panfrost/vulkan/csf/panvk_queue.h
++++ b/src/panfrost/vulkan/csf/panvk_queue.h
+@@ -70,6 +70,7 @@ struct panvk_desc_ringbuf {
+    struct panvk_priv_mem syncobj;
+    struct pan_kmod_bo *bo;
+    uint64_t size;
++   uint64_t alias_size;
+    struct {
+       uint64_t dev;
+       void *host;
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+index e1ba143..d2c18e6 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+@@ -5,6 +5,9 @@
+  */
+ 
+ #include "drm-uapi/panthor_drm.h"
++#ifdef HAVE_PAN_KMOD_KBASE
++#include "drm-uapi/mali_kbase_ioctl.h"
++#endif
+ 
+ #include "genxml/cs_builder.h"
+ #include "genxml/decode.h"
+@@ -52,24 +55,33 @@ finish_render_desc_ringbuf(struct panvk_gpu_queue *queue)
+       panvk_address_binding_report(dev, NULL, ringbuf->addr.dev, ringbuf->size,
+                                    VK_DEVICE_ADDRESS_BINDING_TYPE_UNBIND_EXT);
+ 
+-      struct pan_kmod_vm_op op = {
+-         .type = PAN_KMOD_VM_OP_TYPE_UNMAP,
+-         .va = {
+-            .start = ringbuf->addr.dev,
+-            .size = ringbuf->size * (tracing_enabled ? 2 : 1),
+-         },
+-      };
++#ifdef HAVE_PAN_KMOD_KBASE
++      if (pan_kmod_dev_is_kbase(dev->kmod.dev)) {
++         if (ringbuf->alias_size)
++            kbase_kmod_alias_destroy(dev->kmod.dev, ringbuf->addr.dev,
++                                     ringbuf->alias_size);
++      } else
++#endif
++      {
++         struct pan_kmod_vm_op op = {
++            .type = PAN_KMOD_VM_OP_TYPE_UNMAP,
++            .va = {
++               .start = ringbuf->addr.dev,
++               .size = ringbuf->size * (tracing_enabled ? 2 : 1),
++            },
++         };
+ 
+-      ASSERTED int ret =
+-         pan_kmod_vm_bind(dev->kmod.vm, PAN_KMOD_VM_OP_MODE_IMMEDIATE, &op, 1);
+-      assert(!ret);
++         ASSERTED int ret =
++            pan_kmod_vm_bind(dev->kmod.vm, PAN_KMOD_VM_OP_MODE_IMMEDIATE, &op, 1);
++         assert(!ret);
+ 
+-      panvk_as_free(dev, ringbuf->addr.dev, ringbuf->size * 2);
++         panvk_as_free(dev, ringbuf->addr.dev, ringbuf->size * 2);
++      }
+    }
+ 
+    if (ringbuf->addr.host) {
+       ASSERTED int ret =
+-         os_munmap(ringbuf->addr.host, ringbuf->size);
++         pan_kmod_bo_munmap(ringbuf->bo, ringbuf->addr.host);
+       assert(!ret);
+    }
+ 
+@@ -110,49 +122,65 @@ init_render_desc_ringbuf(struct panvk_gpu_queue *queue)
+                              "Failed to CPU map ringbuf BO");
+    }
+ 
+-   /* We choose the alignment to guarantee that we won't ever cross a 4G
+-    * boundary when accessing the mapping. This way we can encode the wraparound
+-    * using 32-bit operations. */
+-   dev_addr = panvk_as_alloc(dev, PANVK_NO_EXEC_VA_HEAP, ringbuf->size * 2,
+-                             ringbuf->size * 2);
+-
+-   if (!dev_addr)
+-      return panvk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+-                          "Failed to allocate virtual address for ringbuf BO");
++#ifdef HAVE_PAN_KMOD_KBASE
++   if (pan_kmod_dev_is_kbase(dev->kmod.dev)) {
++      if (tracing_enabled) {
++         dev_addr = kbase_kmod_bo_gpu_va(ringbuf->bo);
++         ringbuf->alias_size = 0;
++      } else {
++         ret = kbase_kmod_alias_create(dev->kmod.dev, ringbuf->bo, 2,
++                                       &dev_addr, &ringbuf->alias_size);
++         if (ret)
++            return panvk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                                "Failed to create kbase 2x alias for ringbuf BO");
++      }
++   } else
++#endif
++   {
++      /* We choose the alignment to guarantee that we won't ever cross a 4G
++       * boundary when accessing the mapping. This way we can encode the wraparound
++       * using 32-bit operations. */
++      dev_addr = panvk_as_alloc(dev, PANVK_NO_EXEC_VA_HEAP, ringbuf->size * 2,
++                                ringbuf->size * 2);
++
++      if (!dev_addr)
++         return panvk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                             "Failed to allocate virtual address for ringbuf BO");
+ 
+-   struct pan_kmod_vm_op vm_ops[] = {
+-      {
+-         .type = PAN_KMOD_VM_OP_TYPE_MAP,
+-         .va = {
+-            .start = dev_addr,
+-            .size = ringbuf->size,
+-         },
+-         .map = {
+-            .bo = ringbuf->bo,
+-            .bo_offset = 0,
+-         },
+-      },
+-      {
+-         .type = PAN_KMOD_VM_OP_TYPE_MAP,
+-         .va = {
+-            .start = dev_addr + ringbuf->size,
+-            .size = ringbuf->size,
++      struct pan_kmod_vm_op vm_ops[] = {
++         {
++            .type = PAN_KMOD_VM_OP_TYPE_MAP,
++            .va = {
++               .start = dev_addr,
++               .size = ringbuf->size,
++            },
++            .map = {
++               .bo = ringbuf->bo,
++               .bo_offset = 0,
++            },
+          },
+-         .map = {
+-            .bo = ringbuf->bo,
+-            .bo_offset = 0,
++         {
++            .type = PAN_KMOD_VM_OP_TYPE_MAP,
++            .va = {
++               .start = dev_addr + ringbuf->size,
++               .size = ringbuf->size,
++            },
++            .map = {
++               .bo = ringbuf->bo,
++               .bo_offset = 0,
++            },
+          },
+-      },
+-   };
++      };
+ 
+-   /* If tracing is enabled, we keep the second part of the mapping unmapped
+-    * to serve as a guard region. */
+-   ret = pan_kmod_vm_bind(dev->kmod.vm, PAN_KMOD_VM_OP_MODE_IMMEDIATE, vm_ops,
+-                          tracing_enabled ? 1 : ARRAY_SIZE(vm_ops));
+-   if (ret) {
+-      panvk_as_free(dev, dev_addr, ringbuf->size * 2);
+-      return panvk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+-                          "Failed to GPU map ringbuf BO");
++      /* If tracing is enabled, we keep the second part of the mapping unmapped
++       * to serve as a guard region. */
++      ret = pan_kmod_vm_bind(dev->kmod.vm, PAN_KMOD_VM_OP_MODE_IMMEDIATE, vm_ops,
++                             tracing_enabled ? 1 : ARRAY_SIZE(vm_ops));
++      if (ret) {
++         panvk_as_free(dev, dev_addr, ringbuf->size * 2);
++         return panvk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                             "Failed to GPU map ringbuf BO");
++      }
+    }
+ 
+    ringbuf->addr.dev = dev_addr;
+@@ -217,12 +245,13 @@ finish_subqueue_tracing(struct panvk_gpu_queue *queue,
+          pan_kmod_vm_bind(dev->kmod.vm, PAN_KMOD_VM_OP_MODE_IMMEDIATE, &op, 1);
+       assert(!ret);
+ 
+-      panvk_as_free(dev, subq->tracebuf.addr.dev, subq->tracebuf.size + pgsize);
++      if (!(dev->kmod.vm->flags & PAN_KMOD_VM_FLAG_AUTO_VA))
++         panvk_as_free(dev, subq->tracebuf.addr.dev, subq->tracebuf.size + pgsize);
+    }
+ 
+    if (subq->tracebuf.addr.host) {
+       ASSERTED int ret =
+-         os_munmap(subq->tracebuf.addr.host, subq->tracebuf.size);
++         pan_kmod_bo_munmap(subq->tracebuf.bo, subq->tracebuf.addr.host);
+       assert(!ret);
+    }
+ 
+@@ -237,7 +266,7 @@ init_subqueue_tracing(struct panvk_gpu_queue *queue,
+ {
+    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+    struct panvk_subqueue *subq = &queue->subqueues[subqueue];
+-   uint64_t dev_addr;
++   uint64_t dev_addr = PAN_KMOD_VM_MAP_AUTO_VA;
+ 
+    if (!PANVK_DEBUG(TRACE))
+       return VK_SUCCESS;
+@@ -269,14 +298,16 @@ init_subqueue_tracing(struct panvk_gpu_queue *queue,
+                           "Failed to CPU map tracebuf");
+    }
+ 
+-   /* Add a guard page. */
++   /* Add a guard page when using explicit VA allocation. */
+    uint64_t pgsize = panvk_get_gpu_page_size(dev);
+-   dev_addr = panvk_as_alloc(dev, PANVK_NO_EXEC_VA_HEAP,
+-                             subq->tracebuf.size + pgsize, pgsize);
++   if (!(dev->kmod.vm->flags & PAN_KMOD_VM_FLAG_AUTO_VA)) {
++      dev_addr = panvk_as_alloc(dev, PANVK_NO_EXEC_VA_HEAP,
++                                subq->tracebuf.size + pgsize, pgsize);
+ 
+-   if (!dev_addr)
+-      return panvk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+-                          "Failed to allocate virtual address for tracebuf");
++      if (!dev_addr)
++         return panvk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                             "Failed to allocate virtual address for tracebuf");
++   }
+ 
+    struct pan_kmod_vm_op vm_op = {
+       .type = PAN_KMOD_VM_OP_TYPE_MAP,
+@@ -295,12 +326,13 @@ init_subqueue_tracing(struct panvk_gpu_queue *queue,
+    int ret =
+       pan_kmod_vm_bind(dev->kmod.vm, PAN_KMOD_VM_OP_MODE_IMMEDIATE, &vm_op, 1);
+    if (ret) {
+-      panvk_as_free(dev, dev_addr, subq->tracebuf.size + pgsize);
++      if (!(dev->kmod.vm->flags & PAN_KMOD_VM_FLAG_AUTO_VA))
++         panvk_as_free(dev, dev_addr, subq->tracebuf.size + pgsize);
+       return panvk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                           "Failed to GPU map ringbuf BO");
+    }
+ 
+-   subq->tracebuf.addr.dev = dev_addr;
++   subq->tracebuf.addr.dev = vm_op.va.start;
+ 
+    panvk_address_binding_report(dev, NULL, subq->tracebuf.addr.dev,
+                                 subq->tracebuf.size,
+@@ -532,6 +564,15 @@ init_subqueue(struct panvk_gpu_queue *queue, enum panvk_subqueue_id subqueue)
+ 
+    panvk_priv_mem_flush(queue->tiler_heap.desc, 4096, cs_root_chunk_size(&b));
+ 
++#ifdef HAVE_PAN_KMOD_KBASE
++   if (pan_kmod_dev_is_kbase(dev->kmod.dev)) {
++      /* Phase 3 registers/binds the CSF queues and submits this init CS. */
++      cs_builder_fini(&b);
++      pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
++      return VK_SUCCESS;
++   }
++#endif
++
+    struct drm_panthor_sync_op syncop = {
+       .flags =
+          DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_SYNCOBJ | DRM_PANTHOR_SYNC_OP_SIGNAL,
+@@ -636,6 +677,25 @@ err_cleanup_queue:
+    return result;
+ }
+ 
++#ifdef HAVE_PAN_KMOD_KBASE
++static uint8_t
++panthor_priority_to_kbase_priority(enum drm_panthor_group_priority prio)
++{
++   switch (prio) {
++   case PANTHOR_GROUP_PRIORITY_LOW:
++      return BASE_QUEUE_GROUP_PRIORITY_LOW;
++   case PANTHOR_GROUP_PRIORITY_MEDIUM:
++      return BASE_QUEUE_GROUP_PRIORITY_MEDIUM;
++   case PANTHOR_GROUP_PRIORITY_HIGH:
++      return BASE_QUEUE_GROUP_PRIORITY_HIGH;
++   case PANTHOR_GROUP_PRIORITY_REALTIME:
++      return BASE_QUEUE_GROUP_PRIORITY_REALTIME;
++   default:
++      return BASE_QUEUE_GROUP_PRIORITY_MEDIUM;
++   }
++}
++#endif
++
+ static VkResult
+ create_group(struct panvk_gpu_queue *queue,
+              enum drm_panthor_group_priority group_priority,
+@@ -645,6 +705,32 @@ create_group(struct panvk_gpu_queue *queue,
+    const struct panvk_physical_device *phys_dev =
+       to_panvk_physical_device(queue->vk.base.device->physical);
+ 
++   uint8_t max_compute_cores = util_bitcount64(phys_dev->compute_core_mask);
++   uint8_t max_fragment_cores = util_bitcount64(phys_dev->fragment_core_mask);
++
++   if (shader_core_count) {
++      max_compute_cores = MIN2(shader_core_count, max_compute_cores);
++      max_fragment_cores = MIN2(shader_core_count, max_fragment_cores);
++   }
++
++#ifdef HAVE_PAN_KMOD_KBASE
++   if (pan_kmod_dev_is_kbase(dev->kmod.dev)) {
++      uint8_t handle = 0;
++      uint32_t uid = 0;
++      int ret = kbase_kmod_csf_group_create(
++         dev->kmod.dev, 1 /* tiler_mask */, phys_dev->fragment_core_mask,
++         phys_dev->compute_core_mask, PANVK_SUBQUEUE_COUNT,
++         panthor_priority_to_kbase_priority(group_priority), 1 /* tiler_max */,
++         max_fragment_cores, max_compute_cores, &handle, &uid);
++      if (ret)
++         return panvk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
++                             "Failed to create kbase CSF scheduling group");
++
++      queue->group_handle = handle;
++      return VK_SUCCESS;
++   }
++#endif
++
+    struct drm_panthor_queue_create qc[] = {
+       [PANVK_SUBQUEUE_VERTEX_TILER] =
+          {
+@@ -663,14 +749,6 @@ create_group(struct panvk_gpu_queue *queue,
+          },
+    };
+ 
+-   uint8_t max_compute_cores = util_bitcount64(phys_dev->compute_core_mask);
+-   uint8_t max_fragment_cores = util_bitcount64(phys_dev->fragment_core_mask);
+-
+-   if (shader_core_count) {
+-      max_compute_cores = MIN2(shader_core_count, max_compute_cores);
+-      max_fragment_cores = MIN2(shader_core_count, max_fragment_cores);
+-   }
+-
+    struct drm_panthor_group_create gc = {
+       .compute_core_mask = phys_dev->compute_core_mask,
+       .fragment_core_mask = phys_dev->fragment_core_mask,
+@@ -696,6 +774,16 @@ static void
+ destroy_group(struct panvk_gpu_queue *queue)
+ {
+    const struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
++
++#ifdef HAVE_PAN_KMOD_KBASE
++   if (pan_kmod_dev_is_kbase(dev->kmod.dev)) {
++      ASSERTED int ret = kbase_kmod_csf_group_destroy(
++         dev->kmod.dev, (uint8_t)queue->group_handle);
++      assert(!ret);
++      return;
++   }
++#endif
++
+    struct drm_panthor_group_destroy gd = {
+       .group_handle = queue->group_handle,
+    };
+@@ -745,28 +833,50 @@ init_tiler(struct panvk_gpu_queue *queue)
+       goto err_free_desc;
+    }
+ 
+-   struct drm_panthor_tiler_heap_create thc = {
+-      .vm_id = pan_kmod_vm_handle(dev->kmod.vm),
+-      .chunk_size = tiler_heap->chunk_size,
+-      .initial_chunk_count = phys_dev->csf.tiler.initial_chunks,
+-      .max_chunks = phys_dev->csf.tiler.max_chunks,
+-      .target_in_flight = 65535,
+-   };
++   uint64_t first_chunk_va = 0;
++
++#ifdef HAVE_PAN_KMOD_KBASE
++   if (pan_kmod_dev_is_kbase(dev->kmod.dev)) {
++      uint64_t heap_va = 0;
++      int ret = kbase_kmod_csf_tiler_heap_create(
++         dev->kmod.dev, tiler_heap->chunk_size,
++         phys_dev->csf.tiler.initial_chunks, phys_dev->csf.tiler.max_chunks,
++         65535, 0 /* buf_desc_va */, &heap_va, &first_chunk_va);
++      if (ret) {
++         result = panvk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
++                               "Failed to create kbase tiler heap context");
++         goto err_free_desc;
++      }
+ 
+-   int ret = pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANTHOR_TILER_HEAP_CREATE,
+-                            &thc);
+-   if (ret) {
+-      result = panvk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
+-                            "Failed to create a tiler heap context");
+-      goto err_free_desc;
+-   }
++      tiler_heap->context.handle = 0;
++      tiler_heap->context.dev_addr = heap_va;
++   } else
++#endif
++   {
++      struct drm_panthor_tiler_heap_create thc = {
++         .vm_id = pan_kmod_vm_handle(dev->kmod.vm),
++         .chunk_size = tiler_heap->chunk_size,
++         .initial_chunk_count = phys_dev->csf.tiler.initial_chunks,
++         .max_chunks = phys_dev->csf.tiler.max_chunks,
++         .target_in_flight = 65535,
++      };
++
++      int ret = pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANTHOR_TILER_HEAP_CREATE,
++                               &thc);
++      if (ret) {
++         result = panvk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
++                               "Failed to create a tiler heap context");
++         goto err_free_desc;
++      }
+ 
+-   tiler_heap->context.handle = thc.handle;
+-   tiler_heap->context.dev_addr = thc.tiler_heap_ctx_gpu_va;
++      tiler_heap->context.handle = thc.handle;
++      tiler_heap->context.dev_addr = thc.tiler_heap_ctx_gpu_va;
++      first_chunk_va = thc.first_heap_chunk_gpu_va;
++   }
+ 
+    panvk_priv_mem_write_desc(tiler_heap->desc, 0, TILER_HEAP, cfg) {
+       cfg.size = tiler_heap->chunk_size;
+-      cfg.base = thc.first_heap_chunk_gpu_va;
++      cfg.base = first_chunk_va;
+       cfg.bottom = cfg.base + 64;
+       cfg.top = cfg.base + cfg.size;
+    }
+@@ -784,12 +894,24 @@ cleanup_tiler(struct panvk_gpu_queue *queue)
+ {
+    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+    struct panvk_tiler_heap *tiler_heap = &queue->tiler_heap;
+-   struct drm_panthor_tiler_heap_destroy thd = {
+-      .handle = tiler_heap->context.handle,
+-   };
+-   ASSERTED int ret =
+-      pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANTHOR_TILER_HEAP_DESTROY, &thd);
+-   assert(!ret);
++
++#ifdef HAVE_PAN_KMOD_KBASE
++   if (pan_kmod_dev_is_kbase(dev->kmod.dev)) {
++      if (tiler_heap->context.dev_addr) {
++         ASSERTED int ret = kbase_kmod_csf_tiler_heap_destroy(
++            dev->kmod.dev, tiler_heap->context.dev_addr);
++         assert(!ret);
++      }
++   } else
++#endif
++   {
++      struct drm_panthor_tiler_heap_destroy thd = {
++         .handle = tiler_heap->context.handle,
++      };
++      ASSERTED int ret =
++         pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANTHOR_TILER_HEAP_DESTROY, &thd);
++      assert(!ret);
++   }
+ 
+    panvk_pool_free_mem(&tiler_heap->desc);
+    panvk_pool_free_mem(&tiler_heap->oom_fbd);
+@@ -1221,6 +1343,16 @@ panvk_queue_submit_ioctl(struct panvk_queue_submit *submit)
+     * make sure things are GPU-visible. */
+    pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
+ 
++#ifdef HAVE_PAN_KMOD_KBASE
++   if (pan_kmod_dev_is_kbase(dev->kmod.dev)) {
++      /* Phase 3 wires CSF queue ringbuffer submission (CS_QUEUE_REGISTER /
++       * CS_QUEUE_BIND / CS_QUEUE_KICK) for Mali kbase.
++       */
++      return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
++                       "kbase CSF command submission not yet enabled (Phase 3)");
++   }
++#endif
++
+    struct drm_panthor_group_submit gsubmit = {
+       .group_handle = queue->group_handle,
+       .queue_submits =
+@@ -1511,6 +1643,19 @@ panvk_per_arch(gpu_queue_check_status)(struct vk_queue *vk_queue)
+       }
+    }
+ 
++#ifdef HAVE_PAN_KMOD_KBASE
++   if (pan_kmod_dev_is_kbase(dev->kmod.dev)) {
++      if (!kbase_kmod_csf_group_has_error(dev->kmod.dev,
++                                          (uint8_t)queue->group_handle))
++         return VK_SUCCESS;
++
++      u_printf_with_ctx(stdout, &dev->printf.ctx);
++      vk_queue_set_lost(&queue->vk, "kbase CSG %u fatal error",
++                        queue->group_handle);
++      return VK_ERROR_DEVICE_LOST;
++   }
++#endif
++
+    int ret = pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANTHOR_GROUP_GET_STATE,
+                             &state);
+    if (!ret && !state.state)
+diff --git a/src/panfrost/vulkan/panvk_device_memory.c b/src/panfrost/vulkan/panvk_device_memory.c
+index 3e302ef..101a120 100644
+--- a/src/panfrost/vulkan/panvk_device_memory.c
++++ b/src/panfrost/vulkan/panvk_device_memory.c
+@@ -258,11 +258,11 @@ panvk_FreeMemory(VkDevice _device, VkDeviceMemory _mem,
+                             pan_kmod_bo_size(mem->bo));
+ 
+       if (mem->debug.host_mapping)
+-         os_munmap(mem->debug.host_mapping, pan_kmod_bo_size(mem->bo));
++         pan_kmod_bo_munmap(mem->bo, mem->debug.host_mapping);
+    }
+ 
+    if (mem->addr.host) {
+-      ASSERTED int ret = os_munmap(mem->addr.host, pan_kmod_bo_size(mem->bo));
++      ASSERTED int ret = pan_kmod_bo_munmap(mem->bo, mem->addr.host);
+       assert(!ret);
+    }
+ 
+@@ -372,7 +372,7 @@ panvk_UnmapMemory2KHR(VkDevice _device,
+          return panvk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED,
+                              "Failed to reserve VA on unmap.");
+    } else {
+-      ASSERTED int ret = os_munmap(mem->addr.host, pan_kmod_bo_size(mem->bo));
++      ASSERTED int ret = pan_kmod_bo_munmap(mem->bo, mem->addr.host);
+       assert(!ret);
+    }
+ 
+diff --git a/src/panfrost/vulkan/panvk_host_copy.c b/src/panfrost/vulkan/panvk_host_copy.c
+index fa5f2b9..02503d9 100644
+--- a/src/panfrost/vulkan/panvk_host_copy.c
++++ b/src/panfrost/vulkan/panvk_host_copy.c
+@@ -261,7 +261,7 @@ munmap_planes(struct panvk_image *img,
+       /* No need to call pan_kmod_flush_bo_map_syncs() even if we've written to
+        * the image. This will be done just before the next submit. */
+       ASSERTED int ret =
+-         os_munmap(plane_ptrs[i], pan_kmod_bo_size(img->planes[i].mem->bo));
++         pan_kmod_bo_munmap(img->planes[i].mem->bo, plane_ptrs[i]);
+       assert(!ret);
+ 
+       /* Make sure we reset all mapping entries pointing to the same virtual
+diff --git a/src/panfrost/vulkan/panvk_image.c b/src/panfrost/vulkan/panvk_image.c
+index 2bcd5b0..1f4acc3 100644
+--- a/src/panfrost/vulkan/panvk_image.c
++++ b/src/panfrost/vulkan/panvk_image.c
+@@ -700,7 +700,7 @@ panvk_image_plane_bind_mem(struct panvk_device *dev,
+                                  crc_size, PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH);
+ 
+       if (temporary_map) {
+-         int ret = os_munmap(cpu_map, pan_kmod_bo_size(mem->bo));
++         int ret = pan_kmod_bo_munmap(mem->bo, cpu_map);
+          assert(!ret);
+       }
+    }
+diff --git a/src/panfrost/vulkan/panvk_instance.c b/src/panfrost/vulkan/panvk_instance.c
+index b519885..f9c944c 100644
+--- a/src/panfrost/vulkan/panvk_instance.c
++++ b/src/panfrost/vulkan/panvk_instance.c
+@@ -156,6 +156,46 @@ panvk_physical_device_try_create(struct vk_instance *vk_instance,
+    return VK_SUCCESS;
+ }
+ 
++#ifdef HAVE_PAN_KMOD_KBASE
++#define PANVK_KBASE_MAX_NODES 8
++
++static VkResult
++panvk_enumerate_kbase_physical_devices(struct vk_instance *vk_instance)
++{
++   struct panvk_instance *instance =
++      container_of(vk_instance, struct panvk_instance, vk);
++   bool found = false;
++
++   for (unsigned i = 0; i < PANVK_KBASE_MAX_NODES; i++) {
++      char path[32];
++      snprintf(path, sizeof(path), "/dev/mali%u", i);
++      if (access(path, R_OK | W_OK) != 0)
++         continue;
++
++      struct panvk_physical_device *device =
++         vk_zalloc(&instance->vk.alloc, sizeof(*device), 8,
++                   VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
++      if (!device)
++         return panvk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++      VkResult result = panvk_physical_device_init_kbase(device, instance, path);
++      if (result == VK_SUCCESS) {
++         list_addtail(&device->vk.link, &vk_instance->physical_devices.list);
++         found = true;
++      } else {
++         vk_free(&instance->vk.alloc, device);
++         if (result != VK_ERROR_INCOMPATIBLE_DRIVER)
++            return result;
++      }
++   }
++
++   /* Return VK_ERROR_INCOMPATIBLE_DRIVER if no kbase node was found so
++    * vk_instance falls through to DRM enumeration (panthor/panfrost).
++    */
++   return found ? VK_SUCCESS : VK_ERROR_INCOMPATIBLE_DRIVER;
++}
++#endif
++
+ static void
+ panvk_destroy_physical_device(struct vk_physical_device *device)
+ {
+@@ -255,6 +295,10 @@ panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
+       .priv = &instance->vk.alloc,
+    };
+ 
++#ifdef HAVE_PAN_KMOD_KBASE
++   instance->vk.physical_devices.enumerate =
++      panvk_enumerate_kbase_physical_devices;
++#endif
+    instance->vk.physical_devices.try_create_for_drm =
+       panvk_physical_device_try_create;
+    instance->vk.physical_devices.destroy = panvk_destroy_physical_device;
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index f500314..55e2359 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -73,10 +73,10 @@ PER_ARCH_FUNCS(13);
+ PER_ARCH_FUNCS(14);
+ 
+ static VkResult
+-create_kmod_dev(struct panvk_physical_device *device,
+-                const struct panvk_instance *instance, drmDevicePtr drm_device)
++create_kmod_dev_from_path(struct panvk_physical_device *device,
++                          const struct panvk_instance *instance,
++                          const char *path)
+ {
+-   const char *path = drm_device->nodes[DRM_NODE_RENDER];
+    int fd = open(path, O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+       return panvk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
+@@ -108,10 +108,19 @@ create_kmod_dev(struct panvk_physical_device *device,
+ static VkResult
+ get_drm_device_ids(struct panvk_physical_device *device,
+                    const struct panvk_instance *instance,
+-                   drmDevicePtr drm_device)
++                   drmDevicePtr drm_device, const char *kbase_path)
+ {
+    struct stat st;
+ 
++   if (kbase_path) {
++      if (stat(kbase_path, &st)) {
++         return vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
++                          "failed to query kbase node stat");
++      }
++      device->drm.render_rdev = st.st_rdev;
++      return VK_SUCCESS;
++   }
++
+    if (stat(drm_device->nodes[DRM_NODE_RENDER], &st)) {
+       return vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
+                        "failed to query render node stat");
+@@ -423,17 +432,25 @@ panvk_physical_device_finish(struct panvk_physical_device *device)
+    vk_physical_device_finish(&device->vk);
+ }
+ 
+-VkResult
+-panvk_physical_device_init(struct panvk_physical_device *device,
+-                           struct panvk_instance *instance,
+-                           drmDevicePtr drm_device)
++static VkResult
++panvk_physical_device_init_common(struct panvk_physical_device *device,
++                                  struct panvk_instance *instance,
++                                  drmDevicePtr drm_device,
++                                  const char *kbase_path)
+ {
+    VkResult result;
++   const char *dev_path =
++      kbase_path ? kbase_path : drm_device->nodes[DRM_NODE_RENDER];
+ 
+-   result = create_kmod_dev(device, instance, drm_device);
++   result = create_kmod_dev_from_path(device, instance, dev_path);
+    if (result != VK_SUCCESS)
+       return result;
+ 
++#ifdef HAVE_PAN_KMOD_KBASE
++   if (kbase_path)
++      snprintf(device->kbase_path, sizeof(device->kbase_path), "%s", kbase_path);
++#endif
++
+    unsigned core_count =
+       pan_query_core_count(&device->kmod.dev->props);
+    device->model = pan_get_model(device->kmod.dev->props.gpu_id,
+@@ -476,7 +493,7 @@ panvk_physical_device_init(struct panvk_physical_device *device,
+       goto fail;
+    }
+ 
+-   result = get_drm_device_ids(device, instance, drm_device);
++   result = get_drm_device_ids(device, instance, drm_device, kbase_path);
+    if (result != VK_SUCCESS)
+       goto fail;
+ 
+@@ -557,6 +574,24 @@ fail:
+    return result;
+ }
+ 
++VkResult
++panvk_physical_device_init(struct panvk_physical_device *device,
++                           struct panvk_instance *instance,
++                           drmDevicePtr drm_device)
++{
++   return panvk_physical_device_init_common(device, instance, drm_device, NULL);
++}
++
++#ifdef HAVE_PAN_KMOD_KBASE
++VkResult
++panvk_physical_device_init_kbase(struct panvk_physical_device *device,
++                                 struct panvk_instance *instance,
++                                 const char *kbase_path)
++{
++   return panvk_physical_device_init_common(device, instance, NULL, kbase_path);
++}
++#endif
++
+ static void
+ panvk_fill_global_priority(const struct panvk_physical_device *physical_device,
+                            uint32_t family_idx,
+diff --git a/src/panfrost/vulkan/panvk_physical_device.h b/src/panfrost/vulkan/panvk_physical_device.h
+index 2211e74..18f7faa 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.h
++++ b/src/panfrost/vulkan/panvk_physical_device.h
+@@ -58,6 +58,10 @@ struct panvk_physical_device {
+       dev_t render_rdev;
+    } drm;
+ 
++#ifdef HAVE_PAN_KMOD_KBASE
++   char kbase_path[32];
++#endif
++
+    struct {
+       const struct pan_blendable_format *blendable;
+       const struct pan_format *all;
+@@ -104,6 +108,12 @@ VkResult panvk_physical_device_init(struct panvk_physical_device *device,
+                                     struct panvk_instance *instance,
+                                     drmDevicePtr drm_device);
+ 
++#ifdef HAVE_PAN_KMOD_KBASE
++VkResult panvk_physical_device_init_kbase(struct panvk_physical_device *device,
++                                          struct panvk_instance *instance,
++                                          const char *kbase_path);
++#endif
++
+ void panvk_physical_device_finish(struct panvk_physical_device *device);
+ 
+ 
+diff --git a/src/panfrost/vulkan/panvk_priv_bo.c b/src/panfrost/vulkan/panvk_priv_bo.c
+index 2b77d64..307d859 100644
+--- a/src/panfrost/vulkan/panvk_priv_bo.c
++++ b/src/panfrost/vulkan/panvk_priv_bo.c
+@@ -102,7 +102,7 @@ err_return_va:
+ 
+ err_munmap_bo:
+    if (priv_bo->addr.host) {
+-      ret = os_munmap(priv_bo->addr.host, pan_kmod_bo_size(bo));
++      ret = pan_kmod_bo_munmap(bo, priv_bo->addr.host);
+       assert(!ret);
+    }
+ 
+@@ -162,7 +162,7 @@ panvk_priv_bo_destroy(struct panvk_priv_bo *priv_bo)
+    }
+ 
+    if (priv_bo->addr.host) {
+-      ret = os_munmap(priv_bo->addr.host, pan_kmod_bo_size(priv_bo->bo));
++      ret = pan_kmod_bo_munmap(priv_bo->bo, priv_bo->addr.host);
+       assert(!ret);
+    }
+ 
+diff --git a/src/panfrost/vulkan/panvk_vX_device.c b/src/panfrost/vulkan/panvk_vX_device.c
+index a28094a..0928884 100644
+--- a/src/panfrost/vulkan/panvk_vX_device.c
++++ b/src/panfrost/vulkan/panvk_vX_device.c
+@@ -513,11 +513,25 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
+       .free = panvk_kmod_free,
+       .priv = &device->vk.alloc,
+    };
++   int dev_fd;
++#ifdef HAVE_PAN_KMOD_KBASE
++   if (physical_device->kbase_path[0] != '\0')
++      dev_fd = open(physical_device->kbase_path, O_RDWR | O_CLOEXEC);
++   else
++#endif
++      dev_fd = os_dupfd_cloexec(physical_device->kmod.dev->fd);
++
++   if (dev_fd < 0) {
++      result = panvk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
++                            "cannot open device fd: %m");
++      goto err_finish_dev;
++   }
++
+    device->kmod.dev = pan_kmod_dev_create(
+-      os_dupfd_cloexec(physical_device->kmod.dev->fd),
+-      physical_device->kmod.dev->flags, &device->kmod.allocator);
++      dev_fd, physical_device->kmod.dev->flags, &device->kmod.allocator);
+ 
+    if (!device->kmod.dev) {
++      close(dev_fd);
+       result = panvk_errorf(instance, VK_ERROR_OUT_OF_HOST_MEMORY,
+                             "cannot create device");
+       goto err_finish_dev;
+@@ -533,7 +547,10 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
+    uint64_t user_va_start = pan_clamp_to_usable_va_range(
+       device->kmod.dev, PANVK_VA_RESERVE_BOTTOM);
+    uint64_t user_va_end = physical_device->memory.max_supported_va;
+-   uint32_t vm_flags = PAN_ARCH < 10 ? PAN_KMOD_VM_FLAG_AUTO_VA : 0;
++   uint32_t vm_flags =
++      (PAN_ARCH < 10 || pan_kmod_dev_is_kbase(device->kmod.dev))
++         ? PAN_KMOD_VM_FLAG_AUTO_VA
++         : 0;
+ 
+    device->kmod.vm =
+       pan_kmod_vm_create(device->kmod.dev, vm_flags,
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index 3203156..1464752 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -185,13 +185,13 @@ panvk_per_arch(get_physical_device_extensions)(
+       .EXT_legacy_dithering = true,
+       .EXT_line_rasterization = true,
+       .EXT_load_store_op_none = true,
+-      .EXT_map_memory_placed = true,
++      .EXT_map_memory_placed = !pan_kmod_dev_is_kbase(device->kmod.dev),
+       .EXT_nested_command_buffer = PAN_ARCH >= 10,
+       .EXT_memory_budget = true,
+       .EXT_non_seamless_cube_map = true,
+       .EXT_mutable_descriptor_type = PAN_ARCH >= 9,
+       .EXT_multisampled_render_to_single_sampled = true,
+-      .EXT_physical_device_drm = true,
++      .EXT_physical_device_drm = !pan_kmod_dev_is_kbase(device->kmod.dev),
+       .EXT_pipeline_creation_cache_control = true,
+       .EXT_pipeline_creation_feedback = true,
+       .EXT_pipeline_robustness = true,
+@@ -302,7 +302,8 @@ panvk_per_arch(get_physical_device_features)(
+    const struct panvk_physical_device *device, struct vk_features *features)
+ {
+    const bool has_gralloc = vk_android_get_ugralloc() != NULL;
+-   bool has_sparse = PAN_ARCH >= 10;
++   const bool is_kbase = pan_kmod_dev_is_kbase(device->kmod.dev);
++   bool has_sparse = PAN_ARCH >= 10 && !is_kbase;
+ 
+    *features = (struct vk_features){
+       /* Vulkan 1.0 */
+@@ -425,7 +426,8 @@ panvk_per_arch(get_physical_device_features)(
+       .bufferDeviceAddress = true,
+       /* only expose for CSF/panthor, and if we have extended VA ranges */
+       .bufferDeviceAddressCaptureReplay =
+-         (PAN_ARCH >= 10) && (device->memory.max_supported_va > (1ull << 32)),
++         (PAN_ARCH >= 10) && !is_kbase &&
++         (device->memory.max_supported_va > (1ull << 32)),
+       .bufferDeviceAddressMultiDevice = false,
+       .vulkanMemoryModel = true,
+       .vulkanMemoryModelDeviceScope = true,
+@@ -1366,7 +1368,8 @@ panvk_per_arch(get_physical_device_properties)(
+ 
+    snprintf(properties->driverName, VK_MAX_DRIVER_NAME_SIZE, "panvk");
+    snprintf(properties->driverInfo, VK_MAX_DRIVER_INFO_SIZE,
+-            "Mesa " PACKAGE_VERSION MESA_GIT_SHA1);
++            "Mesa " PACKAGE_VERSION MESA_GIT_SHA1 "%s",
++            pan_kmod_dev_is_kbase(device->kmod.dev) ? " (PANVK-G720 kbase)" : "");
+ 
+    /* VK_EXT_physical_device_drm */
+    if (device->drm.primary_rdev) {
+-- 
+2.56.1
+

@@ -1,0 +1,763 @@
+/*
+ * Copyright © 2026 PANVK-G720 Contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * Phase 2 on-device Vulkan smoke test for PANVK-G720 (Mali-G720 / kbase CSF).
+ * Loads libvulkan_panfrost.so directly via Android Vulkan HAL ("HMI") inside
+ * an unprivileged untrusted_app process — no root and no system loader needed.
+ */
+
+#include <dlfcn.h>
+#include <errno.h>
+#include <inttypes.h>
+#include <jni.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan.h>
+
+/* Minimal Android hwvulkan HAL ABI (matching AOSP hardware/hwvulkan.h LP64). */
+struct panvk_hw_module_t;
+struct panvk_hw_device_t;
+
+struct panvk_hw_module_methods_t {
+   int (*open)(const struct panvk_hw_module_t *module, const char *id,
+               struct panvk_hw_device_t **device);
+};
+
+struct panvk_hw_module_t {
+   uint32_t tag;
+   uint16_t module_api_version;
+   uint16_t hal_api_version;
+   const char *id;
+   const char *name;
+   const char *author;
+   struct panvk_hw_module_methods_t *methods;
+   void *dso;
+   uint64_t reserved[32 - 7];
+};
+
+struct panvk_hw_device_t {
+   uint32_t tag;
+   uint32_t version;
+   struct panvk_hw_module_t *module;
+   uint64_t reserved[12];
+   int (*close)(struct panvk_hw_device_t *device);
+};
+
+struct panvk_hwvulkan_device_t {
+   struct panvk_hw_device_t common;
+   PFN_vkEnumerateInstanceExtensionProperties EnumerateInstanceExtensionProperties;
+   PFN_vkCreateInstance CreateInstance;
+   PFN_vkGetInstanceProcAddr GetInstanceProcAddr;
+};
+
+/* Tiny valid SPIR-V 1.0 compute shader:
+ *   layout(local_size_x = 1) in;
+ *   layout(set = 0, binding = 0) buffer Data { uint values[]; } data;
+ *   void main() { uint idx = gl_GlobalInvocationID.x; data.values[idx] += 42u; }
+ */
+static const uint32_t kSmokeComputeSpv[] = {
+   0x07230203,0x00010000,0x0008000b,0x00000020,0x00000000,0x00020011,0x00000001,0x0006000b,
+   0x00000001,0x4c534c47,0x6474732e,0x3035342e,0x00000000,0x0003000e,0x00000000,0x00000001,
+   0x0006000f,0x00000005,0x00000004,0x6e69616d,0x00000000,0x0000000b,0x00060010,0x00000004,
+   0x00000011,0x00000001,0x00000001,0x00000001,0x00030003,0x00000002,0x000001c2,0x00040005,
+   0x00000004,0x6e69616d,0x00000000,0x00030005,0x00000008,0x00786469,0x00080005,0x0000000b,
+   0x475f6c67,0x61626f6c,0x766e496c,0x7461636f,0x496e6f69,0x00000044,0x00040005,0x00000011,
+   0x61746144,0x00000000,0x00050006,0x00000011,0x00000000,0x756c6176,0x00007365,0x00040005,
+   0x00000013,0x61746164,0x00000000,0x00040047,0x0000000b,0x0000000b,0x0000001c,0x00040047,
+   0x00000010,0x00000006,0x00000004,0x00030047,0x00000011,0x00000003,0x00050048,0x00000011,
+   0x00000000,0x00000023,0x00000000,0x00040047,0x00000013,0x00000021,0x00000000,0x00040047,
+   0x00000013,0x00000022,0x00000000,0x00040047,0x0000001f,0x0000000b,0x00000019,0x00020013,
+   0x00000002,0x00030021,0x00000003,0x00000002,0x00040015,0x00000006,0x00000020,0x00000000,
+   0x00040020,0x00000007,0x00000007,0x00000006,0x00040017,0x00000009,0x00000006,0x00000003,
+   0x00040020,0x0000000a,0x00000001,0x00000009,0x0004003b,0x0000000a,0x0000000b,0x00000001,
+   0x0004002b,0x00000006,0x0000000c,0x00000000,0x00040020,0x0000000d,0x00000001,0x00000006,
+   0x0003001d,0x00000010,0x00000006,0x0003001e,0x00000011,0x00000010,0x00040020,0x00000012,
+   0x00000002,0x00000011,0x0004003b,0x00000012,0x00000013,0x00000002,0x00040015,0x00000014,
+   0x00000020,0x00000001,0x0004002b,0x00000014,0x00000015,0x00000000,0x00040020,0x00000018,
+   0x00000002,0x00000006,0x0004002b,0x00000006,0x0000001b,0x0000002a,0x0004002b,0x00000006,
+   0x0000001e,0x00000001,0x0006002c,0x00000009,0x0000001f,0x0000001e,0x0000001e,0x0000001e,
+   0x00050036,0x00000002,0x00000004,0x00000000,0x00000003,0x000200f8,0x00000005,0x0004003b,
+   0x00000007,0x00000008,0x00000007,0x00050041,0x0000000d,0x0000000e,0x0000000b,0x0000000c,
+   0x0004003d,0x00000006,0x0000000f,0x0000000e,0x0003003e,0x00000008,0x0000000f,0x0004003d,
+   0x00000006,0x00000016,0x00000008,0x0004003d,0x00000006,0x00000017,0x00000008,0x00060041,
+   0x00000018,0x00000019,0x00000013,0x00000015,0x00000017,0x0004003d,0x00000006,0x0000001a,
+   0x00000019,0x00050080,0x00000006,0x0000001c,0x0000001a,0x0000001b,0x00060041,0x00000018,
+   0x0000001d,0x00000013,0x00000015,0x00000016,0x0003003e,0x0000001d,0x0000001c,0x000100fd,
+   0x00010038
+};
+
+struct log_buf {
+   char *data;
+   size_t len;
+   size_t cap;
+};
+
+static void
+lb_appendf(struct log_buf *b, const char *fmt, ...)
+{
+   va_list ap, ap2;
+   va_start(ap, fmt);
+   va_copy(ap2, ap);
+   int needed = vsnprintf(NULL, 0, fmt, ap);
+   va_end(ap);
+
+   if (needed <= 0) {
+      va_end(ap2);
+      return;
+   }
+
+   if (b->len + (size_t)needed + 1 > b->cap) {
+      size_t new_cap = b->cap ? b->cap * 2 : 8192;
+      while (new_cap < b->len + (size_t)needed + 1)
+         new_cap *= 2;
+      char *p = realloc(b->data, new_cap);
+      if (!p) {
+         va_end(ap2);
+         return;
+      }
+      b->data = p;
+      b->cap = new_cap;
+   }
+
+   vsnprintf(b->data + b->len, b->cap - b->len, fmt, ap2);
+   b->len += (size_t)needed;
+   va_end(ap2);
+}
+
+static void
+append_mesa_logcat(struct log_buf *b)
+{
+   char cmd[128];
+   snprintf(cmd, sizeof(cmd), "logcat -d --pid=%d -v brief MESA:V *:S 2>&1",
+            (int)getpid());
+   FILE *fp = popen(cmd, "r");
+   if (!fp)
+      return;
+
+   lb_appendf(b, "\n================================================================\n");
+   lb_appendf(b, "  MESA / KBASE LOGCAT (pid=%d)\n", (int)getpid());
+   lb_appendf(b, "================================================================\n");
+
+   char line[512];
+   int count = 0;
+   while (fgets(line, sizeof(line), fp) && count < 80) {
+      lb_appendf(b, "  %s", line);
+      count++;
+   }
+   if (count == 0)
+      lb_appendf(b, "  (nenhuma linha MESA capturada)\n");
+
+   pclose(fp);
+}
+
+#define LOAD_INST(fn) \
+   PFN_##fn p_##fn = (PFN_##fn)get_inst_proc(instance, #fn)
+
+#define LOAD_DEV(fn) \
+   PFN_##fn p_##fn = (PFN_##fn)p_vkGetDeviceProcAddr(device, #fn)
+
+JNIEXPORT jstring JNICALL
+Java_dev_panvkg720_smoke_MainActivity_runVulkanSmoke(JNIEnv *env, jobject thiz,
+                                                     jstring j_lib_dir)
+{
+   (void)thiz;
+   struct log_buf b = {0};
+   int passed = 0;
+   int failed = 0;
+
+   setenv("PANVK_DEBUG", "startup", 1);
+
+   const char *lib_dir = (*env)->GetStringUTFChars(env, j_lib_dir, NULL);
+   char so_path[512];
+   snprintf(so_path, sizeof(so_path), "%s/libvulkan_panfrost.so", lib_dir);
+   (*env)->ReleaseStringUTFChars(env, j_lib_dir, lib_dir);
+
+   lb_appendf(&b, "PANVK-G720 Phase 2 Vulkan Smoke Test v0.2.0\n");
+   lb_appendf(&b, "================================================================\n");
+   lb_appendf(&b, "  1. DLOPEN & ANDROID VULKAN HAL (HMI)\n");
+   lb_appendf(&b, "================================================================\n");
+   lb_appendf(&b, "  path = %s\n", so_path);
+
+   void *dl = dlopen(so_path, RTLD_NOW | RTLD_LOCAL);
+   if (!dl) {
+      lb_appendf(&b, "  [FAIL] dlopen failed: %s\n", dlerror());
+      failed++;
+      goto done;
+   }
+   lb_appendf(&b, "  [PASS] dlopen(libvulkan_panfrost.so, RTLD_NOW) = OK\n");
+   passed++;
+
+   struct panvk_hw_module_t *hmi =
+      (struct panvk_hw_module_t *)dlsym(dl, "HMI");
+   if (!hmi || !hmi->methods || !hmi->methods->open) {
+      lb_appendf(&b, "  [FAIL] dlsym(\"HMI\") invalid\n");
+      failed++;
+      dlclose(dl);
+      goto done;
+   }
+   lb_appendf(&b, "  HMI name=\"%s\" author=\"%s\" id=\"%s\"\n",
+              hmi->name ? hmi->name : "?",
+              hmi->author ? hmi->author : "?",
+              hmi->id ? hmi->id : "?");
+
+   struct panvk_hw_device_t *raw_hal_dev = NULL;
+   int hal_rc = hmi->methods->open(hmi, "vk0", &raw_hal_dev);
+   if (hal_rc != 0 || !raw_hal_dev) {
+      lb_appendf(&b, "  [FAIL] HMI->open(\"vk0\") returned %d\n", hal_rc);
+      failed++;
+      dlclose(dl);
+      goto done;
+   }
+   struct panvk_hwvulkan_device_t *hal =
+      (struct panvk_hwvulkan_device_t *)raw_hal_dev;
+   PFN_vkGetInstanceProcAddr get_inst_proc = hal->GetInstanceProcAddr;
+   if (!get_inst_proc || !hal->CreateInstance) {
+      lb_appendf(&b, "  [FAIL] HAL proc pointers are NULL\n");
+      failed++;
+      raw_hal_dev->close(raw_hal_dev);
+      dlclose(dl);
+      goto done;
+   }
+   lb_appendf(&b, "  [PASS] HMI->open(\"vk0\") = OK\n");
+   passed++;
+
+   /* ====================================================================== */
+   lb_appendf(&b, "\n================================================================\n");
+   lb_appendf(&b, "  2. INSTANCE & PHYSICAL DEVICE ENUMERATION (/dev/mali0)\n");
+   lb_appendf(&b, "================================================================\n");
+
+   PFN_vkEnumerateInstanceVersion p_vkEnumerateInstanceVersion =
+      (PFN_vkEnumerateInstanceVersion)get_inst_proc(NULL, "vkEnumerateInstanceVersion");
+   if (p_vkEnumerateInstanceVersion) {
+      uint32_t api_ver = 0;
+      VkResult vr = p_vkEnumerateInstanceVersion(&api_ver);
+      lb_appendf(&b, "  vkEnumerateInstanceVersion = %d (%u.%u.%u)\n", vr,
+                 VK_API_VERSION_MAJOR(api_ver), VK_API_VERSION_MINOR(api_ver),
+                 VK_API_VERSION_PATCH(api_ver));
+   }
+
+   VkApplicationInfo app_info = {
+      .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+      .pApplicationName = "PANVK-G720 Smoke Phase 2",
+      .applicationVersion = 1,
+      .apiVersion = VK_API_VERSION_1_3,
+   };
+   VkInstanceCreateInfo inst_ci = {
+      .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+      .pApplicationInfo = &app_info,
+   };
+   VkInstance instance = VK_NULL_HANDLE;
+   VkResult vr = hal->CreateInstance(&inst_ci, NULL, &instance);
+   if (vr != VK_SUCCESS || instance == VK_NULL_HANDLE) {
+      lb_appendf(&b, "  [FAIL] vkCreateInstance = %d\n", vr);
+      failed++;
+      raw_hal_dev->close(raw_hal_dev);
+      dlclose(dl);
+      goto done;
+   }
+   lb_appendf(&b, "  [PASS] vkCreateInstance = VK_SUCCESS\n");
+   passed++;
+
+   LOAD_INST(vkDestroyInstance);
+   LOAD_INST(vkEnumeratePhysicalDevices);
+   LOAD_INST(vkGetPhysicalDeviceProperties2);
+   LOAD_INST(vkGetPhysicalDeviceFeatures2);
+   LOAD_INST(vkGetPhysicalDeviceMemoryProperties);
+   LOAD_INST(vkGetPhysicalDeviceQueueFamilyProperties);
+   LOAD_INST(vkEnumerateDeviceExtensionProperties);
+   LOAD_INST(vkCreateDevice);
+   LOAD_INST(vkGetDeviceProcAddr);
+
+   uint32_t pd_count = 0;
+   vr = p_vkEnumeratePhysicalDevices(instance, &pd_count, NULL);
+   lb_appendf(&b, "  vkEnumeratePhysicalDevices(count) = %d (count=%u)\n", vr,
+              pd_count);
+   if (vr != VK_SUCCESS || pd_count == 0) {
+      lb_appendf(&b, "  [FAIL] No PanVK physical devices found\n");
+      failed++;
+      p_vkDestroyInstance(instance, NULL);
+      raw_hal_dev->close(raw_hal_dev);
+      dlclose(dl);
+      goto done;
+   }
+
+   VkPhysicalDevice pdevs[4];
+   if (pd_count > 4)
+      pd_count = 4;
+   vr = p_vkEnumeratePhysicalDevices(instance, &pd_count, pdevs);
+   VkPhysicalDevice pdev = pdevs[0];
+
+   VkPhysicalDeviceDriverProperties drv_props = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES,
+   };
+   VkPhysicalDeviceProperties2 props2 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+      .pNext = &drv_props,
+   };
+   p_vkGetPhysicalDeviceProperties2(pdev, &props2);
+
+   lb_appendf(&b, "  [PASS] deviceName      = %s\n", props2.properties.deviceName);
+   lb_appendf(&b, "         vendorID/devID  = 0x%04x / 0x%08x\n",
+              props2.properties.vendorID, props2.properties.deviceID);
+   lb_appendf(&b, "         apiVersion      = %u.%u.%u\n",
+              VK_API_VERSION_MAJOR(props2.properties.apiVersion),
+              VK_API_VERSION_MINOR(props2.properties.apiVersion),
+              VK_API_VERSION_PATCH(props2.properties.apiVersion));
+   lb_appendf(&b, "         driverName      = %s\n", drv_props.driverName);
+   lb_appendf(&b, "         driverInfo      = %s\n", drv_props.driverInfo);
+   lb_appendf(&b, "         timestampPeriod = %.3f ns\n",
+              props2.properties.limits.timestampPeriod);
+   passed++;
+
+   VkPhysicalDeviceFeatures2 feats2 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+   };
+   p_vkGetPhysicalDeviceFeatures2(pdev, &feats2);
+   lb_appendf(&b, "         ETC2=%d ASTC_LDR=%d BC=%d sparse=%d\n",
+              feats2.features.textureCompressionETC2,
+              feats2.features.textureCompressionASTC_LDR,
+              feats2.features.textureCompressionBC,
+              feats2.features.sparseBinding);
+
+   uint32_t ext_count = 0;
+   p_vkEnumerateDeviceExtensionProperties(pdev, NULL, &ext_count, NULL);
+   lb_appendf(&b, "         deviceExtensions= %u\n", ext_count);
+
+   VkPhysicalDeviceMemoryProperties mem_props = {0};
+   p_vkGetPhysicalDeviceMemoryProperties(pdev, &mem_props);
+   lb_appendf(&b, "         memoryHeaps=%u (heap[0]=%" PRIu64 " MiB), memoryTypes=%u\n",
+              mem_props.memoryHeapCount,
+              mem_props.memoryHeaps[0].size / (1024ull * 1024ull),
+              mem_props.memoryTypeCount);
+   for (uint32_t i = 0; i < mem_props.memoryTypeCount; i++) {
+      lb_appendf(&b, "           memType[%u]: flags=0x%x heap=%u\n", i,
+                 mem_props.memoryTypes[i].propertyFlags,
+                 mem_props.memoryTypes[i].heapIndex);
+   }
+
+   uint32_t qf_count = 0;
+   p_vkGetPhysicalDeviceQueueFamilyProperties(pdev, &qf_count, NULL);
+   VkQueueFamilyProperties qfs[4];
+   if (qf_count > 4)
+      qf_count = 4;
+   p_vkGetPhysicalDeviceQueueFamilyProperties(pdev, &qf_count, qfs);
+   for (uint32_t i = 0; i < qf_count; i++) {
+      lb_appendf(&b, "         queueFamily[%u]: flags=0x%x count=%u tsBits=%u\n",
+                 i, qfs[i].queueFlags, qfs[i].queueCount,
+                 qfs[i].timestampValidBits);
+   }
+
+   /* ====================================================================== */
+   lb_appendf(&b, "\n================================================================\n");
+   lb_appendf(&b, "  3. DEVICE CREATION (kbase CSG + TILER HEAP + 2x RINGBUF ALIAS)\n");
+   lb_appendf(&b, "================================================================\n");
+
+   float q_prio = 1.0f;
+   VkDeviceQueueCreateInfo q_ci = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+      .queueFamilyIndex = 0,
+      .queueCount = 1,
+      .pQueuePriorities = &q_prio,
+   };
+   VkPhysicalDeviceVulkan12Features feat12 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+      .timelineSemaphore = VK_TRUE,
+      .bufferDeviceAddress = VK_TRUE,
+   };
+   VkDeviceCreateInfo dev_ci = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .pNext = &feat12,
+      .queueCreateInfoCount = 1,
+      .pQueueCreateInfos = &q_ci,
+   };
+   VkDevice device = VK_NULL_HANDLE;
+   vr = p_vkCreateDevice(pdev, &dev_ci, NULL, &device);
+   if (vr != VK_SUCCESS || device == VK_NULL_HANDLE) {
+      lb_appendf(&b, "  [FAIL] vkCreateDevice = %d\n", vr);
+      failed++;
+      p_vkDestroyInstance(instance, NULL);
+      raw_hal_dev->close(raw_hal_dev);
+      dlclose(dl);
+      goto done;
+   }
+   lb_appendf(&b, "  [PASS] vkCreateDevice = VK_SUCCESS (real kbase CSG + tiler heap + 2x alias!)\n");
+   passed++;
+
+   LOAD_DEV(vkDestroyDevice);
+   LOAD_DEV(vkGetDeviceQueue);
+   LOAD_DEV(vkAllocateMemory);
+   LOAD_DEV(vkFreeMemory);
+   LOAD_DEV(vkMapMemory);
+   LOAD_DEV(vkUnmapMemory);
+   LOAD_DEV(vkFlushMappedMemoryRanges);
+   LOAD_DEV(vkInvalidateMappedMemoryRanges);
+   LOAD_DEV(vkCreateBuffer);
+   LOAD_DEV(vkDestroyBuffer);
+   LOAD_DEV(vkGetBufferMemoryRequirements);
+   LOAD_DEV(vkBindBufferMemory);
+   LOAD_DEV(vkGetBufferDeviceAddress);
+   LOAD_DEV(vkCreateImage);
+   LOAD_DEV(vkDestroyImage);
+   LOAD_DEV(vkGetImageMemoryRequirements);
+   LOAD_DEV(vkBindImageMemory);
+   LOAD_DEV(vkCreateShaderModule);
+   LOAD_DEV(vkDestroyShaderModule);
+   LOAD_DEV(vkCreateDescriptorSetLayout);
+   LOAD_DEV(vkDestroyDescriptorSetLayout);
+   LOAD_DEV(vkCreatePipelineLayout);
+   LOAD_DEV(vkDestroyPipelineLayout);
+   LOAD_DEV(vkCreateComputePipelines);
+   LOAD_DEV(vkDestroyPipeline);
+   LOAD_DEV(vkCreateFence);
+   LOAD_DEV(vkDestroyFence);
+   LOAD_DEV(vkGetFenceStatus);
+   LOAD_DEV(vkResetFences);
+   LOAD_DEV(vkCreateSemaphore);
+   LOAD_DEV(vkDestroySemaphore);
+   LOAD_DEV(vkSignalSemaphore);
+   LOAD_DEV(vkGetSemaphoreCounterValue);
+   LOAD_DEV(vkWaitSemaphores);
+
+   VkQueue queue = VK_NULL_HANDLE;
+   p_vkGetDeviceQueue(device, 0, 0, &queue);
+   lb_appendf(&b, "  vkGetDeviceQueue(0,0) = %p\n", (void *)queue);
+
+   /* ====================================================================== */
+   lb_appendf(&b, "\n================================================================\n");
+   lb_appendf(&b, "  4. MEMORY ALLOC / SAME_VA MAP / FLUSH / UNMAP / RE-MAP\n");
+   lb_appendf(&b, "================================================================\n");
+
+   uint32_t host_visible_type = UINT32_MAX;
+   for (uint32_t i = 0; i < mem_props.memoryTypeCount; i++) {
+      VkMemoryPropertyFlags f = mem_props.memoryTypes[i].propertyFlags;
+      if (!(f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+         continue;
+      if (host_visible_type == UINT32_MAX)
+         host_visible_type = i;
+
+      VkMemoryAllocateInfo mai = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .allocationSize = 65536,
+         .memoryTypeIndex = i,
+      };
+      VkDeviceMemory mem = VK_NULL_HANDLE;
+      vr = p_vkAllocateMemory(device, &mai, NULL, &mem);
+      if (vr != VK_SUCCESS) {
+         lb_appendf(&b, "  [FAIL] memType[%u] vkAllocateMemory = %d\n", i, vr);
+         failed++;
+         continue;
+      }
+
+      void *ptr1 = NULL;
+      vr = p_vkMapMemory(device, mem, 0, 65536, 0, &ptr1);
+      if (vr != VK_SUCCESS || !ptr1) {
+         lb_appendf(&b, "  [FAIL] memType[%u] vkMapMemory #1 = %d\n", i, vr);
+         failed++;
+         p_vkFreeMemory(device, mem, NULL);
+         continue;
+      }
+
+      volatile uint32_t *u32 = (volatile uint32_t *)ptr1;
+      u32[0] = 0xCAFEBABEu ^ i;
+      u32[1024] = 0x1337C0DEu + i;
+
+      VkMappedMemoryRange range = {
+         .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+         .memory = mem,
+         .offset = 0,
+         .size = VK_WHOLE_SIZE,
+      };
+      if (!(f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+         p_vkFlushMappedMemoryRanges(device, 1, &range);
+         p_vkInvalidateMappedMemoryRanges(device, 1, &range);
+      }
+
+      /* Critical kbase SAME_VA test: Unmap must NOT destroy the GPU/CPU VA! */
+      p_vkUnmapMemory(device, mem);
+
+      void *ptr2 = NULL;
+      vr = p_vkMapMemory(device, mem, 0, 65536, 0, &ptr2);
+      if (vr != VK_SUCCESS || !ptr2) {
+         lb_appendf(&b, "  [FAIL] memType[%u] vkMapMemory #2 after Unmap = %d\n", i, vr);
+         failed++;
+         p_vkFreeMemory(device, mem, NULL);
+         continue;
+      }
+
+      volatile uint32_t *u32_2 = (volatile uint32_t *)ptr2;
+      bool ok = (u32_2[0] == (0xCAFEBABEu ^ i)) && (u32_2[1024] == (0x1337C0DEu + i));
+      lb_appendf(&b, "  [%s] memType[%u] (flags=0x%x): ptr1=%p ptr2=%p readback=%s\n",
+                 ok ? "PASS" : "FAIL", i, f, ptr1, ptr2, ok ? "OK" : "MISMATCH");
+      if (ok)
+         passed++;
+      else
+         failed++;
+
+      p_vkUnmapMemory(device, mem);
+      p_vkFreeMemory(device, mem, NULL);
+   }
+
+   /* ====================================================================== */
+   lb_appendf(&b, "\n================================================================\n");
+   lb_appendf(&b, "  5. BUFFER + BDA + IMAGE + VALHALL v12 COMPUTE PIPELINE COMPILE\n");
+   lb_appendf(&b, "================================================================\n");
+
+   VkBufferCreateInfo buf_ci = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = 4096,
+      .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+               VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+   };
+   VkBuffer buf = VK_NULL_HANDLE;
+   vr = p_vkCreateBuffer(device, &buf_ci, NULL, &buf);
+   if (vr == VK_SUCCESS) {
+      VkMemoryRequirements reqs = {0};
+      p_vkGetBufferMemoryRequirements(device, buf, &reqs);
+      VkMemoryAllocateFlagsInfo afi = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+         .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+      };
+      VkMemoryAllocateInfo mai = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .pNext = &afi,
+         .allocationSize = reqs.size,
+         .memoryTypeIndex = host_visible_type,
+      };
+      VkDeviceMemory bmem = VK_NULL_HANDLE;
+      vr = p_vkAllocateMemory(device, &mai, NULL, &bmem);
+      if (vr == VK_SUCCESS) {
+         vr = p_vkBindBufferMemory(device, buf, bmem, 0);
+         VkBufferDeviceAddressInfo bdai = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+            .buffer = buf,
+         };
+         VkDeviceAddress bda = p_vkGetBufferDeviceAddress(device, &bdai);
+         lb_appendf(&b, "  [%s] Buffer + BDA = 0x%" PRIx64 " (bind=%d)\n",
+                    (vr == VK_SUCCESS && bda != 0) ? "PASS" : "FAIL",
+                    (uint64_t)bda, vr);
+         if (vr == VK_SUCCESS && bda != 0)
+            passed++;
+         else
+            failed++;
+         p_vkDestroyBuffer(device, buf, NULL);
+         p_vkFreeMemory(device, bmem, NULL);
+      } else {
+         lb_appendf(&b, "  [FAIL] Buffer vkAllocateMemory = %d\n", vr);
+         failed++;
+         p_vkDestroyBuffer(device, buf, NULL);
+      }
+   } else {
+      lb_appendf(&b, "  [FAIL] vkCreateBuffer = %d\n", vr);
+      failed++;
+   }
+
+   /* Test Image creation + optimal tiling bind (AFBC/U-interleaved) */
+   VkImageCreateInfo img_ci = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .extent = {256, 256, 1},
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+   };
+   VkImage img = VK_NULL_HANDLE;
+   vr = p_vkCreateImage(device, &img_ci, NULL, &img);
+   if (vr == VK_SUCCESS) {
+      VkMemoryRequirements ireqs = {0};
+      p_vkGetImageMemoryRequirements(device, img, &ireqs);
+      VkMemoryAllocateInfo imai = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .allocationSize = ireqs.size,
+         .memoryTypeIndex = 0,
+      };
+      VkDeviceMemory imem = VK_NULL_HANDLE;
+      vr = p_vkAllocateMemory(device, &imai, NULL, &imem);
+      if (vr == VK_SUCCESS) {
+         vr = p_vkBindImageMemory(device, img, imem, 0);
+         lb_appendf(&b, "  [%s] Image 256x256 RGBA8 OPTIMAL (size=%" PRIu64 ", bind=%d)\n",
+                    vr == VK_SUCCESS ? "PASS" : "FAIL", (uint64_t)ireqs.size, vr);
+         if (vr == VK_SUCCESS)
+            passed++;
+         else
+            failed++;
+         p_vkDestroyImage(device, img, NULL);
+         p_vkFreeMemory(device, imem, NULL);
+      } else {
+         lb_appendf(&b, "  [FAIL] Image vkAllocateMemory = %d\n", vr);
+         failed++;
+         p_vkDestroyImage(device, img, NULL);
+      }
+   } else {
+      lb_appendf(&b, "  [FAIL] vkCreateImage = %d\n", vr);
+      failed++;
+   }
+
+   /* Test SPIR-V -> NIR -> Valhall v12 compiler + EXEC_VA upload! */
+   VkShaderModuleCreateInfo sm_ci = {
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = sizeof(kSmokeComputeSpv),
+      .pCode = kSmokeComputeSpv,
+   };
+   VkShaderModule sm = VK_NULL_HANDLE;
+   vr = p_vkCreateShaderModule(device, &sm_ci, NULL, &sm);
+   if (vr == VK_SUCCESS) {
+      VkDescriptorSetLayoutBinding binding = {
+         .binding = 0,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      };
+      VkDescriptorSetLayoutCreateInfo dsl_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .bindingCount = 1,
+         .pBindings = &binding,
+      };
+      VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+      p_vkCreateDescriptorSetLayout(device, &dsl_ci, NULL, &dsl);
+
+      VkPipelineLayoutCreateInfo pl_ci = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+         .setLayoutCount = 1,
+         .pSetLayouts = &dsl,
+      };
+      VkPipelineLayout pl = VK_NULL_HANDLE;
+      p_vkCreatePipelineLayout(device, &pl_ci, NULL, &pl);
+
+      VkComputePipelineCreateInfo cp_ci = {
+         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+         .stage = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+            .module = sm,
+            .pName = "main",
+         },
+         .layout = pl,
+      };
+      VkPipeline pipe = VK_NULL_HANDLE;
+      vr = p_vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cp_ci, NULL,
+                                      &pipe);
+      lb_appendf(&b, "  [%s] Valhall v12 Compute Pipeline compile + EXEC_VA upload = %d\n",
+                 (vr == VK_SUCCESS && pipe != VK_NULL_HANDLE) ? "PASS" : "FAIL", vr);
+      if (vr == VK_SUCCESS && pipe != VK_NULL_HANDLE) {
+         passed++;
+         p_vkDestroyPipeline(device, pipe, NULL);
+      } else {
+         failed++;
+      }
+      if (pl)
+         p_vkDestroyPipelineLayout(device, pl, NULL);
+      if (dsl)
+         p_vkDestroyDescriptorSetLayout(device, dsl, NULL);
+      p_vkDestroyShaderModule(device, sm, NULL);
+   } else {
+      lb_appendf(&b, "  [FAIL] vkCreateShaderModule = %d\n", vr);
+      failed++;
+   }
+
+   /* ====================================================================== */
+   lb_appendf(&b, "\n================================================================\n");
+   lb_appendf(&b, "  6. SYNC PROVIDER (FENCE + TIMELINE SEMAPHORE)\n");
+   lb_appendf(&b, "================================================================\n");
+
+   VkFenceCreateInfo f_ci = {
+      .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+      .flags = VK_FENCE_CREATE_SIGNALED_BIT,
+   };
+   VkFence fence = VK_NULL_HANDLE;
+   vr = p_vkCreateFence(device, &f_ci, NULL, &fence);
+   if (vr == VK_SUCCESS) {
+      VkResult st1 = p_vkGetFenceStatus(device, fence);
+      p_vkResetFences(device, 1, &fence);
+      VkResult st2 = p_vkGetFenceStatus(device, fence);
+      bool ok = (st1 == VK_SUCCESS && st2 == VK_NOT_READY);
+      lb_appendf(&b, "  [%s] Fence signaled->reset (st1=%d, st2=%d)\n",
+                 ok ? "PASS" : "FAIL", st1, st2);
+      if (ok)
+         passed++;
+      else
+         failed++;
+      p_vkDestroyFence(device, fence, NULL);
+   } else {
+      lb_appendf(&b, "  [FAIL] vkCreateFence = %d\n", vr);
+      failed++;
+   }
+
+   VkSemaphoreTypeCreateInfo st_ci = {
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+      .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
+      .initialValue = 10,
+   };
+   VkSemaphoreCreateInfo sem_ci = {
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+      .pNext = &st_ci,
+   };
+   VkSemaphore tsem = VK_NULL_HANDLE;
+   vr = p_vkCreateSemaphore(device, &sem_ci, NULL, &tsem);
+   if (vr == VK_SUCCESS) {
+      uint64_t v0 = 0, v1 = 0;
+      p_vkGetSemaphoreCounterValue(device, tsem, &v0);
+      VkSemaphoreSignalInfo sig = {
+         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
+         .semaphore = tsem,
+         .value = 42,
+      };
+      p_vkSignalSemaphore(device, &sig);
+      p_vkGetSemaphoreCounterValue(device, tsem, &v1);
+      uint64_t wait_val = 42;
+      VkSemaphoreWaitInfo wi = {
+         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+         .semaphoreCount = 1,
+         .pSemaphores = &tsem,
+         .pValues = &wait_val,
+      };
+      VkResult wr = p_vkWaitSemaphores(device, &wi, 100000000ull);
+      bool ok = (v0 == 10 && v1 == 42 && wr == VK_SUCCESS);
+      lb_appendf(&b, "  [%s] TimelineSemaphore (init=%" PRIu64 ", sig=%" PRIu64 ", wait=%d)\n",
+                 ok ? "PASS" : "FAIL", v0, v1, wr);
+      if (ok)
+         passed++;
+      else
+         failed++;
+      p_vkDestroySemaphore(device, tsem, NULL);
+   } else {
+      lb_appendf(&b, "  [FAIL] Timeline vkCreateSemaphore = %d\n", vr);
+      failed++;
+   }
+
+   /* ====================================================================== */
+   lb_appendf(&b, "\n================================================================\n");
+   lb_appendf(&b, "  7. CLEAN TEARDOWN\n");
+   lb_appendf(&b, "================================================================\n");
+
+   p_vkDestroyDevice(device, NULL);
+   p_vkDestroyInstance(instance, NULL);
+   raw_hal_dev->close(raw_hal_dev);
+   dlclose(dl);
+   lb_appendf(&b, "  [PASS] vkDestroyDevice + vkDestroyInstance + HAL close + dlclose = OK\n");
+   passed++;
+
+done:
+   lb_appendf(&b, "\n================================================================\n");
+   lb_appendf(&b, "  RESULTADO FASE 2: %d PASS / %d FAIL\n", passed, failed);
+   lb_appendf(&b, "================================================================\n");
+
+   append_mesa_logcat(&b);
+
+   jstring out = (*env)->NewStringUTF(env, b.data ? b.data : "OOM");
+   free(b.data);
+   return out;
+}

@@ -1,0 +1,95 @@
+From 00dd4b12b7334c50d8d0941b2aa05e3ec98da032 Mon Sep 17 00:00:00 2001
+From: PANVK-G720 <panvk-g720@local>
+Date: Sun, 20 Dec 2026 23:45:15 +0000
+Subject: [PATCH] meson: add panfrost-kmds build option for kbase backend
+
+---
+ meson.build                       | 20 ++++++++++++++++++++
+ meson.options                     |  9 +++++++++
+ src/panfrost/lib/kmod/meson.build | 17 +++++++++++++++--
+ 3 files changed, 44 insertions(+), 2 deletions(-)
+
+diff --git a/meson.build b/meson.build
+index f676f57..d8adb17 100644
+--- a/meson.build
++++ b/meson.build
+@@ -404,6 +404,26 @@ with_any_panfrost = [
+   with_tools.contains('panfrost'),
+ ].contains(true)
+ 
++panfrost_kmds = get_option('panfrost-kmds')
++with_panfrost_kmd = panfrost_kmds.contains('panfrost')
++with_panthor_kmd = panfrost_kmds.contains('panthor')
++with_kbase_kmd = panfrost_kmds.contains('kbase')
++
++if with_any_panfrost
++  if panfrost_kmds.length() == 0
++    error('At least one panfrost KMD must be enabled in -Dpanfrost-kmds')
++  endif
++  if with_panfrost_kmd
++    pre_args += '-DHAVE_PAN_KMOD_PANFROST'
++  endif
++  if with_panthor_kmd
++    pre_args += '-DHAVE_PAN_KMOD_PANTHOR'
++  endif
++  if with_kbase_kmd
++    pre_args += '-DHAVE_PAN_KMOD_KBASE'
++  endif
++endif
++
+ # needed in the loader
+ if with_nouveau_vk
+   pre_args += '-DHAVE_NVK'
+diff --git a/meson.options b/meson.options
+index beb2837..4b9970e 100644
+--- a/meson.options
++++ b/meson.options
+@@ -213,6 +213,15 @@ option(
+                 'gallium and vulkan driver',
+ )
+ 
++option(
++  'panfrost-kmds',
++  type : 'array',
++  value : ['panfrost', 'panthor'],
++  choices : ['panfrost', 'panthor', 'kbase'],
++  description : 'List of kernel-mode drivers to enable for panfrost ' +
++                'gallium and vulkan driver',
++)
++
+ option(
+   'amdgpu-virtio',
+   type : 'boolean',
+diff --git a/src/panfrost/lib/kmod/meson.build b/src/panfrost/lib/kmod/meson.build
+index 20ee6db..da26930 100644
+--- a/src/panfrost/lib/kmod/meson.build
++++ b/src/panfrost/lib/kmod/meson.build
+@@ -6,10 +6,23 @@ libpankmod_lib_link_with = []
+ libpankmod_lib_inc = []
+ libpankmod_lib_code = [
+   'pan_kmod.c',
+-  'panfrost_kmod.c',
+-  'panthor_kmod.c',
+ ]
+ 
++if with_panfrost_kmd
++  libpankmod_lib_code += 'panfrost_kmod.c'
++endif
++
++if with_panthor_kmd
++  libpankmod_lib_code += 'panthor_kmod.c'
++endif
++
++if with_kbase_kmd
++  libpankmod_lib_code += [
++    'kbase_kmod.c',
++    'kbase_sync_provider.c',
++  ]
++endif
++
+ if with_panfrost_vdrm
+   libpankmod_lib_inc += [inc_virtio_gpu, inc_virtio_vdrm, include_directories('virtio')]
+   libpankmod_lib_args += '-DHAVE_PANFROST_VDRM'
+-- 
+2.56.1
+
