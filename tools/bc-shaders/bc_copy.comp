@@ -1,0 +1,62 @@
+/*
+ * Copyright © 2026 PANVK-G720 Contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * Texel-to-texel image copy compute shader for emulated BC -> BC CmdCopyImage2.
+ */
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#if FMT_KIND == 0
+#define IMG_FMT r8ui
+#elif FMT_KIND == 1
+#define IMG_FMT rg8ui
+#elif FMT_KIND == 2
+#define IMG_FMT rgba8ui
+#else
+#define IMG_FMT rgba16ui
+#endif
+
+#if DST_3D
+layout(set = 0, binding = 0, IMG_FMT) uniform writeonly uimage3D dst_img;
+#else
+layout(set = 0, binding = 0, IMG_FMT) uniform writeonly uimage2DArray dst_img;
+#endif
+
+#if SRC_3D
+layout(set = 0, binding = 1) uniform utexture3D src_img;
+#else
+layout(set = 0, binding = 1) uniform utexture2DArray src_img;
+#endif
+
+layout(push_constant) uniform PushConstants {
+   uint src_off_x;
+   uint src_off_y;
+   uint src_off_z;
+   uint dst_off_x;
+   uint dst_off_y;
+   uint dst_off_z;
+   uint ext_x;
+   uint ext_y;
+   uint ext_z;
+} pc;
+
+void main()
+{
+   uvec3 id = gl_GlobalInvocationID;
+   if (id.x >= pc.ext_x || id.y >= pc.ext_y || id.z >= pc.ext_z)
+      return;
+
+   uvec4 px = texelFetch(src_img,
+                         ivec3(int(pc.src_off_x + id.x),
+                               int(pc.src_off_y + id.y),
+                               int(pc.src_off_z + id.z)),
+                         0);
+   imageStore(dst_img,
+              ivec3(int(pc.dst_off_x + id.x),
+                    int(pc.dst_off_y + id.y),
+                    int(pc.dst_off_z + id.z)),
+              px);
+}

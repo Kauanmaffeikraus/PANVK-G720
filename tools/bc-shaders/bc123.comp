@@ -1,0 +1,184 @@
+/*
+ * Copyright © 2026 PANVK-G720 Contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * GPU compute decoder for BC1 (RGB/RGBA), BC2, and BC3 (UNORM & sRGB).
+ * Each invocation decodes one 4x4 block (local_size = 4x4x1 = 16 lanes =
+ * 1 Valhall warp = 1 exact 16x16 Mali U_INTERLEAVED tile).
+ */
+#version 450
+#if !SRC_IMAGE
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#else
+#extension GL_EXT_samplerless_texture_functions : require
+#endif
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 1) in;
+
+#if DST_3D
+layout(set = 0, binding = 0, rgba8ui) uniform writeonly uimage3D dst_img;
+#else
+layout(set = 0, binding = 0, rgba8ui) uniform writeonly uimage2DArray dst_img;
+#endif
+
+#if SRC_IMAGE
+#if SRC_3D
+layout(set = 0, binding = 1) uniform utexture3D src_img;
+#else
+layout(set = 0, binding = 1) uniform utexture2DArray src_img;
+#endif
+#else
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer SrcU32 {
+   uint data[];
+};
+#endif
+
+layout(push_constant) uniform PushConstants {
+   uint src_lo;
+   uint src_hi;
+   uint row_stride_B;
+   uint slice_stride_B;
+   uint dst_off_x;
+   uint dst_off_y;
+   uint dst_off_z;
+   uint dst_ext_x;
+   uint dst_ext_y;
+   uint dst_ext_z;
+   uint src_off_x;
+   uint src_off_y;
+   uint src_off_z;
+   uint mode; /* 0=BC1_RGB, 1=BC1_RGBA, 2=BC2, 3=BC3 */
+} pc;
+
+#if !SRC_IMAGE
+uvec2 add64(uvec2 base, uint off)
+{
+   uint lo = base.x + off;
+   uint carry = (lo < base.x) ? 1u : 0u;
+   return uvec2(lo, base.y + carry);
+}
+#endif
+
+uvec3 unpack_rgb565(uint c)
+{
+   uint r5 = (c >> 11u) & 31u;
+   uint g6 = (c >> 5u) & 63u;
+   uint b5 = c & 31u;
+   return uvec3((r5 << 3u) | (r5 >> 2u),
+                (g6 << 2u) | (g6 >> 4u),
+                (b5 << 3u) | (b5 >> 2u));
+}
+
+uint extract_u64_bits(uint lo, uint hi, uint bit_off, uint nbits)
+{
+   uint mask = (1u << nbits) - 1u;
+   if (bit_off + nbits <= 32u) {
+      return (lo >> bit_off) & mask;
+   } else if (bit_off >= 32u) {
+      return (hi >> (bit_off - 32u)) & mask;
+   } else {
+      uint lo_bits = 32u - bit_off;
+      return ((lo >> bit_off) | (hi << lo_bits)) & mask;
+   }
+}
+
+uint decode_bc4_unorm_texel(uint a_lo, uint a_hi, uint t)
+{
+   uint a0 = a_lo & 0xFFu;
+   uint a1 = (a_lo >> 8u) & 0xFFu;
+   uint idx = extract_u64_bits(a_lo, a_hi, 16u + t * 3u, 3u);
+   if (idx == 0u) return a0;
+   if (idx == 1u) return a1;
+   if (a0 > a1) {
+      return ((8u - idx) * a0 + (idx - 1u) * a1 + 3u) / 7u;
+   } else {
+      if (idx == 6u) return 0u;
+      if (idx == 7u) return 255u;
+      return ((6u - idx) * a0 + (idx - 1u) * a1 + 2u) / 5u;
+   }
+}
+
+void main()
+{
+   uvec3 bid = gl_GlobalInvocationID;
+   uint bx = bid.x;
+   uint by = bid.y;
+   uint bz = bid.z;
+
+   uint blocks_x = (pc.dst_ext_x + 3u) >> 2u;
+   uint blocks_y = (pc.dst_ext_y + 3u) >> 2u;
+   if (bx >= blocks_x || by >= blocks_y || bz >= pc.dst_ext_z)
+      return;
+
+   uvec4 raw;
+#if SRC_IMAGE
+   raw = texelFetch(src_img,
+                    ivec3(int(pc.src_off_x + bx), int(pc.src_off_y + by),
+                          int(pc.src_off_z + bz)),
+                    0);
+#else
+   uint blk_bytes = (pc.mode <= 1u) ? 8u : 16u;
+   uint byte_off = bz * pc.slice_stride_B + by * pc.row_stride_B + bx * blk_bytes;
+   SrcU32 src = SrcU32(add64(uvec2(pc.src_lo, pc.src_hi), byte_off));
+   raw.x = src.data[0];
+   raw.y = src.data[1];
+   if (blk_bytes == 16u) {
+      raw.z = src.data[2];
+      raw.w = src.data[3];
+   } else {
+      raw.z = 0u;
+      raw.w = 0u;
+   }
+#endif
+
+   uint cword = (pc.mode <= 1u) ? raw.x : raw.z;
+   uint cbits = (pc.mode <= 1u) ? raw.y : raw.w;
+   uint c0_raw = cword & 0xFFFFu;
+   uint c1_raw = cword >> 16u;
+
+   uvec4 pal[4];
+   uvec3 rgb0 = unpack_rgb565(c0_raw);
+   uvec3 rgb1 = unpack_rgb565(c1_raw);
+   pal[0] = uvec4(rgb0, 255u);
+   pal[1] = uvec4(rgb1, 255u);
+
+   if (pc.mode >= 2u || c0_raw > c1_raw) {
+      pal[2] = uvec4((2u * rgb0 + rgb1 + 1u) / 3u, 255u);
+      pal[3] = uvec4((rgb0 + 2u * rgb1 + 1u) / 3u, 255u);
+   } else {
+      pal[2] = uvec4((rgb0 + rgb1) >> 1u, 255u);
+      pal[3] = uvec4(0u, 0u, 0u, (pc.mode == 0u) ? 255u : 0u);
+   }
+
+   uint base_x = bx << 2u;
+   uint base_y = by << 2u;
+   int dst_z = int(pc.dst_off_z + bz);
+
+   for (uint dy = 0u; dy < 4u; dy++) {
+      uint py = base_y + dy;
+      if (py >= pc.dst_ext_y)
+         break;
+      for (uint dx = 0u; dx < 4u; dx++) {
+         uint px = base_x + dx;
+         if (px >= pc.dst_ext_x)
+            break;
+
+         uint t = (dy << 2u) | dx;
+         uint cidx = (cbits >> (t << 1u)) & 3u;
+         uvec4 rgba = pal[cidx];
+
+         if (pc.mode == 2u) {
+            uint aw = (t < 8u) ? raw.x : raw.y;
+            uint a4 = (aw >> ((t & 7u) << 2u)) & 0xFu;
+            rgba.a = (a4 << 4u) | a4;
+         } else if (pc.mode == 3u) {
+            rgba.a = decode_bc4_unorm_texel(raw.x, raw.y, t);
+         }
+
+         imageStore(dst_img,
+                    ivec3(int(pc.dst_off_x + px), int(pc.dst_off_y + py), dst_z),
+                    rgba);
+      }
+   }
+}

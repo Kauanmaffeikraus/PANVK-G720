@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+# Copyright © 2026 PANVK-G720 Contributors
+# SPDX-License-Identifier: MIT
+#
+# Compiles the MIT-licensed BC1-BC7 GLSL 450 GPU compute decoders into
+# SPIR-V C arrays in src/panfrost/vulkan/panvk_bc_spv.h so Android/CI builds
+# require zero external GLSL compiler dependencies at Mesa build time.
+
+import argparse
+import os
+import struct
+import subprocess
+import tempfile
+
+SHADER_DIR = os.path.dirname(os.path.abspath(__file__))
+
+VARIANTS = [
+    # (C symbol name, source file, preprocessor defines)
+    ("panvk_bc123_buf_2d_spv", "bc123.comp", ["SRC_IMAGE=0", "DST_3D=0"]),
+    ("panvk_bc123_buf_3d_spv", "bc123.comp", ["SRC_IMAGE=0", "DST_3D=1"]),
+    ("panvk_bc123_img2d_2d_spv", "bc123.comp", ["SRC_IMAGE=1", "SRC_3D=0", "DST_3D=0"]),
+    ("panvk_bc123_img3d_3d_spv", "bc123.comp", ["SRC_IMAGE=1", "SRC_3D=1", "DST_3D=1"]),
+
+    ("panvk_bc4_buf_2d_spv", "bc45.comp", ["IS_BC5=0", "SRC_IMAGE=0", "DST_3D=0"]),
+    ("panvk_bc4_buf_3d_spv", "bc45.comp", ["IS_BC5=0", "SRC_IMAGE=0", "DST_3D=1"]),
+    ("panvk_bc4_img2d_2d_spv", "bc45.comp", ["IS_BC5=0", "SRC_IMAGE=1", "SRC_3D=0", "DST_3D=0"]),
+    ("panvk_bc4_img3d_3d_spv", "bc45.comp", ["IS_BC5=0", "SRC_IMAGE=1", "SRC_3D=1", "DST_3D=1"]),
+
+    ("panvk_bc5_buf_2d_spv", "bc45.comp", ["IS_BC5=1", "SRC_IMAGE=0", "DST_3D=0"]),
+    ("panvk_bc5_buf_3d_spv", "bc45.comp", ["IS_BC5=1", "SRC_IMAGE=0", "DST_3D=1"]),
+    ("panvk_bc5_img2d_2d_spv", "bc45.comp", ["IS_BC5=1", "SRC_IMAGE=1", "SRC_3D=0", "DST_3D=0"]),
+    ("panvk_bc5_img3d_3d_spv", "bc45.comp", ["IS_BC5=1", "SRC_IMAGE=1", "SRC_3D=1", "DST_3D=1"]),
+
+    ("panvk_bc6h_buf_2d_spv", "bc6h.comp", ["SRC_IMAGE=0", "DST_3D=0"]),
+    ("panvk_bc6h_buf_3d_spv", "bc6h.comp", ["SRC_IMAGE=0", "DST_3D=1"]),
+    ("panvk_bc6h_img2d_2d_spv", "bc6h.comp", ["SRC_IMAGE=1", "SRC_3D=0", "DST_3D=0"]),
+    ("panvk_bc6h_img3d_3d_spv", "bc6h.comp", ["SRC_IMAGE=1", "SRC_3D=1", "DST_3D=1"]),
+
+    ("panvk_bc7_buf_2d_spv", "bc7.comp", ["SRC_IMAGE=0", "DST_3D=0"]),
+    ("panvk_bc7_buf_3d_spv", "bc7.comp", ["SRC_IMAGE=0", "DST_3D=1"]),
+    ("panvk_bc7_img2d_2d_spv", "bc7.comp", ["SRC_IMAGE=1", "SRC_3D=0", "DST_3D=0"]),
+    ("panvk_bc7_img3d_3d_spv", "bc7.comp", ["SRC_IMAGE=1", "SRC_3D=1", "DST_3D=1"]),
+
+    # BC -> BC uncompressed texel copy variants (r8ui, rg8ui, rgba8ui, rgba16ui)
+    ("panvk_bc_copy_r8_2d_2d_spv", "bc_copy.comp", ["FMT_KIND=0", "SRC_3D=0", "DST_3D=0"]),
+    ("panvk_bc_copy_r8_3d_3d_spv", "bc_copy.comp", ["FMT_KIND=0", "SRC_3D=1", "DST_3D=1"]),
+    ("panvk_bc_copy_rg8_2d_2d_spv", "bc_copy.comp", ["FMT_KIND=1", "SRC_3D=0", "DST_3D=0"]),
+    ("panvk_bc_copy_rg8_3d_3d_spv", "bc_copy.comp", ["FMT_KIND=1", "SRC_3D=1", "DST_3D=1"]),
+    ("panvk_bc_copy_rgba8_2d_2d_spv", "bc_copy.comp", ["FMT_KIND=2", "SRC_3D=0", "DST_3D=0"]),
+    ("panvk_bc_copy_rgba8_3d_3d_spv", "bc_copy.comp", ["FMT_KIND=2", "SRC_3D=1", "DST_3D=1"]),
+    ("panvk_bc_copy_rgba16_2d_2d_spv", "bc_copy.comp", ["FMT_KIND=3", "SRC_3D=0", "DST_3D=0"]),
+    ("panvk_bc_copy_rgba16_3d_3d_spv", "bc_copy.comp", ["FMT_KIND=3", "SRC_3D=1", "DST_3D=1"]),
+]
+
+
+def compile_spv(src_file: str, defines: list[str]) -> list[int]:
+    src_path = os.path.join(SHADER_DIR, src_file)
+    with tempfile.NamedTemporaryFile(suffix=".spv", delete=False) as tf:
+        out_path = tf.name
+    try:
+        cmd = [
+            "glslangValidator",
+            "-V",
+            "-g0",
+            "-Os",
+            "--target-env",
+            "vulkan1.2",
+            "-S",
+            "comp",
+            "-o",
+            out_path,
+        ]
+        for d in defines:
+            cmd.append(f"-D{d}")
+        cmd.append(src_path)
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"glslangValidator failed for {src_file} {defines}:\n{res.stdout}\n{res.stderr}"
+            )
+        opt = subprocess.run(
+            ["spirv-opt", "-Os", "--target-env=vulkan1.2", out_path, "-o", out_path],
+            capture_output=True,
+            text=True,
+        )
+        if opt.returncode != 0:
+            raise RuntimeError(f"spirv-opt failed for {src_file} {defines}:\n{opt.stderr}")
+        val = subprocess.run(
+            ["spirv-val", "--target-env", "vulkan1.2", out_path],
+            capture_output=True,
+            text=True,
+        )
+        if val.returncode != 0:
+            raise RuntimeError(f"spirv-val failed for {src_file} {defines}:\n{val.stderr}")
+        data = open(out_path, "rb").read()
+        assert len(data) % 4 == 0
+        words = list(struct.unpack(f"<{len(data)//4}I", data))
+        assert words[0] == 0x07230203, "invalid SPIR-V magic"
+        return words
+    finally:
+        if os.path.exists(out_path):
+            os.unlink(out_path)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", required=True)
+    args = ap.parse_args()
+
+    lines = [
+        "/* AUTO-GENERATED by tools/bc-shaders/gen_bc_spv.py — DO NOT EDIT */",
+        "/* SPDX-License-Identifier: MIT */",
+        "#pragma once",
+        "#include <stdint.h>",
+        "",
+    ]
+
+    total_bytes = 0
+    for sym, src_file, defines in VARIANTS:
+        words = compile_spv(src_file, defines)
+        total_bytes += len(words) * 4
+        lines.append(f"static const uint32_t {sym}[] = {{")
+        for i in range(0, len(words), 8):
+            chunk = ", ".join(f"0x{w:08x}u" for w in words[i : i + 8])
+            lines.append(f"   {chunk},")
+        lines.append("};")
+        lines.append("")
+
+    with open(args.out, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+
+    print(
+        f"Generated {args.out}: {len(VARIANTS)} SPIR-V shaders, {total_bytes} bytes total."
+    )
+
+
+if __name__ == "__main__":
+    main()

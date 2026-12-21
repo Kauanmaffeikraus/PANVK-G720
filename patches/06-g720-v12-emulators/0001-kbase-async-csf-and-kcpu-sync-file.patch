@@ -1,0 +1,1994 @@
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index c8c83ee..5604a61 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -616,8 +616,9 @@ kbase_kmod_dev_query_user_va_range(const struct pan_kmod_dev *dev)
+ }
+ 
+ static struct pan_kmod_bo *
+-kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm,
+-                    uint64_t size, uint32_t flags)
++kbase_kmod_bo_alloc_kflags(struct pan_kmod_dev *dev,
++                           struct pan_kmod_vm *exclusive_vm, uint64_t size,
++                           uint32_t flags, uint64_t kflags, bool log_error)
+ {
+    struct kbase_kmod_dev *kbase_dev =
+       container_of(dev, struct kbase_kmod_dev, base);
+@@ -625,25 +626,8 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm,
+    size_t page_size = kbase_dev->page_size;
+    uint64_t aligned_size = align64(MAX2(size, (uint64_t)page_size), page_size);
+    uint64_t va_pages = aligned_size / page_size;
+-   bool is_exec = (flags & PAN_KMOD_BO_FLAG_EXECUTABLE) != 0;
+    bool no_mmap = (flags & PAN_KMOD_BO_FLAG_NO_MMAP) != 0;
+ 
+-   uint64_t kflags = BASE_MEM_PROT_GPU_RD | BASE_MEM_COHERENT_LOCAL;
+-   if (is_exec) {
+-      /* Executable buffers live in EXEC_VA (4 GiB bounded) without SAME_VA. */
+-      kflags |= BASE_MEM_PROT_GPU_EX | BASE_MEM_PROT_CPU_RD |
+-                BASE_MEM_PROT_CPU_WR;
+-   } else {
+-      kflags |= BASE_MEM_SAME_VA | BASE_MEM_PROT_GPU_WR;
+-      if (!no_mmap)
+-         kflags |= BASE_MEM_PROT_CPU_RD | BASE_MEM_PROT_CPU_WR;
+-   }
+-
+-   if (flags & PAN_KMOD_BO_FLAG_WB_MMAP)
+-      kflags |= BASE_MEM_CACHED_CPU;
+-   if (flags & PAN_KMOD_BO_FLAG_GPU_UNCACHED)
+-      kflags |= BASE_MEM_UNCACHED_GPU;
+-
+    union kbase_ioctl_mem_alloc req = {
+       .in = {
+          .va_pages = va_pages,
+@@ -654,9 +638,10 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm,
+    };
+ 
+    if (kbase_ioctl(dev->fd, KBASE_IOCTL_MEM_ALLOC, &req) != 0) {
+-      mesa_loge("kbase: KBASE_IOCTL_MEM_ALLOC(pages=%" PRIu64
+-                ", flags=0x%" PRIx64 ") failed: %s",
+-                va_pages, kflags, strerror(errno));
++      if (log_error)
++         mesa_loge("kbase: KBASE_IOCTL_MEM_ALLOC(pages=%" PRIu64
++                   ", flags=0x%" PRIx64 ") failed: %s",
++                   va_pages, kflags, strerror(errno));
+       return NULL;
+    }
+ 
+@@ -704,6 +689,68 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm,
+    return &kbase_bo->base;
+ }
+ 
++static struct pan_kmod_bo *
++kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm,
++                    uint64_t size, uint32_t flags)
++{
++   bool is_exec = (flags & PAN_KMOD_BO_FLAG_EXECUTABLE) != 0;
++   bool no_mmap = (flags & PAN_KMOD_BO_FLAG_NO_MMAP) != 0;
++
++   uint64_t kflags = BASE_MEM_PROT_GPU_RD | BASE_MEM_COHERENT_LOCAL;
++   if (is_exec) {
++      /* Executable buffers live in EXEC_VA (4 GiB bounded) without SAME_VA. */
++      kflags |= BASE_MEM_PROT_GPU_EX | BASE_MEM_PROT_CPU_RD |
++                BASE_MEM_PROT_CPU_WR;
++   } else {
++      kflags |= BASE_MEM_SAME_VA | BASE_MEM_PROT_GPU_WR;
++      if (!no_mmap)
++         kflags |= BASE_MEM_PROT_CPU_RD | BASE_MEM_PROT_CPU_WR;
++   }
++
++   if (flags & PAN_KMOD_BO_FLAG_WB_MMAP)
++      kflags |= BASE_MEM_CACHED_CPU;
++   if (flags & PAN_KMOD_BO_FLAG_GPU_UNCACHED)
++      kflags |= BASE_MEM_UNCACHED_GPU;
++
++   return kbase_kmod_bo_alloc_kflags(dev, exclusive_vm, size, flags, kflags,
++                                     true);
++}
++
++struct pan_kmod_bo *
++kbase_kmod_bo_alloc_csf_event(struct pan_kmod_dev *dev, struct pan_kmod_vm *vm,
++                              uint64_t size, bool *out_is_csf_event)
++{
++   const uint64_t base_rw = BASE_MEM_PROT_CPU_RD | BASE_MEM_PROT_CPU_WR |
++                            BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR |
++                            BASE_MEM_SAME_VA | BASE_MEM_CSF_EVENT;
++   struct pan_kmod_bo *bo = NULL;
++
++   /* Attempt 1: CSF event memory with explicit GPU-uncached + local coherency. */
++   bo = kbase_kmod_bo_alloc_kflags(
++      dev, vm, size, PAN_KMOD_BO_FLAG_GPU_UNCACHED,
++      base_rw | BASE_MEM_COHERENT_LOCAL | BASE_MEM_UNCACHED_GPU, false);
++   if (!bo) {
++      /* Attempt 2: minimal BASE_MEM_CSF_EVENT flags (mali_kbase chooses
++       * uncached attributes internally on kernels that reject UNCACHED_GPU).
++       */
++      bo = kbase_kmod_bo_alloc_kflags(dev, vm, size,
++                                      PAN_KMOD_BO_FLAG_GPU_UNCACHED, base_rw,
++                                      false);
++   }
++
++   if (bo) {
++      struct kbase_kmod_bo *kbase_bo = container_of(bo, struct kbase_kmod_bo, base);
++      if (out_is_csf_event)
++         *out_is_csf_event = (kbase_bo->kbase_flags & BASE_MEM_CSF_EVENT) != 0;
++      return bo;
++   }
++
++   /* Fallback: plain GPU-uncached BO (async GPU polling works, KCPU CQS off). */
++   if (out_is_csf_event)
++      *out_is_csf_event = false;
++   return kbase_kmod_bo_alloc(dev, vm, size, PAN_KMOD_BO_FLAG_GPU_UNCACHED);
++}
++
+ static int
+ kbase_kmod_kcpu_map_import(struct kbase_kmod_dev *kbase_dev, uint64_t gpu_va,
+                            bool map)
+@@ -1726,6 +1773,67 @@ kbase_kmod_kcpu_queue_enqueue(struct pan_kmod_dev *dev, uint8_t id,
+    return kbase_ioctl(dev->fd, KBASE_IOCTL_KCPU_QUEUE_ENQUEUE, &req);
+ }
+ 
++int
++kbase_kmod_kcpu_export_cqs_fence(struct pan_kmod_dev *dev, uint8_t id,
++                                 const uint64_t *addrs, const uint64_t *gt_vals,
++                                 uint32_t nr_objs, int *out_sync_fd)
++{
++   if (!dev || !addrs || !gt_vals || !out_sync_fd || nr_objs == 0 ||
++       nr_objs > 8) {
++      errno = EINVAL;
++      return -1;
++   }
++
++   struct base_cqs_wait_operation_info objs[8];
++   for (uint32_t i = 0; i < nr_objs; i++) {
++      objs[i] = (struct base_cqs_wait_operation_info){
++         .addr = addrs[i],
++         .val = gt_vals[i],
++         .operation = BASEP_CQS_WAIT_OPERATION_GT,
++         .data_type = BASEP_CQS_DATA_TYPE_U64,
++      };
++   }
++
++   struct base_fence bf = {
++      .basep = {
++         .fd = -1,
++         .stream_fd = -1,
++      },
++   };
++
++   struct base_kcpu_command cmds[2] = {
++      [0] = {
++         .type = BASE_KCPU_COMMAND_TYPE_CQS_WAIT_OPERATION,
++         .info.cqs_wait_operation = {
++            .objs = (uint64_t)(uintptr_t)objs,
++            .nr_objs = nr_objs,
++            .inherit_err_flags = 0,
++         },
++      },
++      [1] = {
++         .type = BASE_KCPU_COMMAND_TYPE_FENCE_SIGNAL,
++         .info.fence = {
++            .fence = (uint64_t)(uintptr_t)&bf,
++         },
++      },
++   };
++
++   int ret = kbase_kmod_kcpu_queue_enqueue(dev, id, cmds, 2);
++   if (ret != 0) {
++      if (bf.basep.fd >= 0)
++         close(bf.basep.fd);
++      return -1;
++   }
++
++   if (bf.basep.fd < 0) {
++      errno = EIO;
++      return -1;
++   }
++
++   *out_sync_fd = bf.basep.fd;
++   return 0;
++}
++
+ const struct pan_kmod_ops kbase_kmod_ops = {
+    .dev_create = kbase_kmod_dev_create,
+    .dev_destroy = kbase_kmod_dev_destroy,
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.h b/src/panfrost/lib/kmod/kbase_kmod.h
+index 4560632..a649d42 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.h
++++ b/src/panfrost/lib/kmod/kbase_kmod.h
+@@ -28,6 +28,11 @@ kbase_kmod_get_csif_props(const struct pan_kmod_dev *dev);
+ 
+ uint64_t kbase_kmod_bo_gpu_va(const struct pan_kmod_bo *bo);
+ 
++struct pan_kmod_bo *kbase_kmod_bo_alloc_csf_event(struct pan_kmod_dev *dev,
++                                                  struct pan_kmod_vm *vm,
++                                                  uint64_t size,
++                                                  bool *out_is_csf_event);
++
+ int kbase_kmod_alias_create(struct pan_kmod_dev *dev, struct pan_kmod_bo *bo,
+                             uint32_t repeat_count, uint64_t *out_gpu_va,
+                             uint64_t *out_size);
+@@ -83,6 +88,10 @@ int kbase_kmod_kcpu_queue_create(struct pan_kmod_dev *dev, uint8_t *out_id);
+ int kbase_kmod_kcpu_queue_destroy(struct pan_kmod_dev *dev, uint8_t id);
+ int kbase_kmod_kcpu_queue_enqueue(struct pan_kmod_dev *dev, uint8_t id,
+                                   const void *commands, uint32_t nr_commands);
++int kbase_kmod_kcpu_export_cqs_fence(struct pan_kmod_dev *dev, uint8_t id,
++                                     const uint64_t *addrs,
++                                     const uint64_t *gt_vals, uint32_t nr_objs,
++                                     int *out_sync_fd);
+ 
+ #if defined(__cplusplus)
+ } /* extern "C" */
+diff --git a/src/panfrost/lib/kmod/kbase_sync_provider.c b/src/panfrost/lib/kmod/kbase_sync_provider.c
+index 4ea4805..0c1d77f 100644
+--- a/src/panfrost/lib/kmod/kbase_sync_provider.c
++++ b/src/panfrost/lib/kmod/kbase_sync_provider.c
+@@ -4,23 +4,65 @@
+  */
+ 
+ #include <errno.h>
++#include <inttypes.h>
+ #include <pthread.h>
++#include <sched.h>
+ #include <stdbool.h>
+ #include <stdint.h>
+ #include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
+ #include <time.h>
+ #include <unistd.h>
+ 
+ #include "drm-uapi/drm.h"
+ 
+ #include "util/libsync.h"
++#include "util/log.h"
+ #include "util/macros.h"
+ #include "util/os_file.h"
+ #include "util/os_time.h"
+ #include "util/sparse_array.h"
+ #include "util/u_atomic.h"
+ 
++#include "kbase_kmod.h"
+ #include "kbase_sync_provider.h"
++#include "pan_kmod.h"
++
++/* Matches struct panvk_cs_sync64 layout written by CSF SYNC_ADD64(SYSTEM). */
++struct kbase_cs_sync64_slot {
++   uint64_t seqno;
++   uint32_t error;
++   uint32_t pad;
++};
++
++struct kbase_sync_block {
++   int32_t refcnt;
++   struct pan_kmod_dev *dev;
++   uint8_t group_handle;
++
++   struct pan_kmod_bo *sync_bo;
++   uint8_t *sync_cpu;
++   uint64_t sync_gpu_va;
++
++   bool is_csf_event;
++   bool has_fence_kcpu;
++   uint8_t fence_kcpu_id;
++   pthread_mutex_t kcpu_lock;
++};
++
++struct kbase_gpu_fence {
++   int32_t refcnt;
++   uint32_t dep_count;
++   struct kbase_gpu_dep deps[KBASE_MAX_FENCE_DEPS];
++   bool completed;
++   bool had_error;
++};
++
++struct kbase_timeline_entry {
++   uint64_t point;
++   struct kbase_gpu_fence *fence;
++};
+ 
+ struct kbase_syncobj {
+    /* For binary syncobjs: value == 0 (unsignaled) or >= 1 (signaled).
+@@ -30,6 +72,14 @@ struct kbase_syncobj {
+ 
+    /* Optional imported Linux sync_file fd backing a binary payload. */
+    int sync_file_fd;
++
++   /* Optional in-flight GPU completion fence backing a binary payload. */
++   struct kbase_gpu_fence *gpu_fence;
++
++   /* Optional in-flight GPU completion fences backing timeline points. */
++   struct kbase_timeline_entry *tl_entries;
++   uint32_t tl_count;
++   uint32_t tl_cap;
+ };
+ 
+ struct kbase_sync_table {
+@@ -45,6 +95,455 @@ struct kbase_sync_provider {
+    struct kbase_sync_table *table;
+ };
+ 
++/* =========================================================================
++ * Refcounted per-queue GPU sync block (CSF event BO + optional fence KCPU)
++ * ========================================================================= */
++
++static inline volatile struct kbase_cs_sync64_slot *
++sync_block_slot(const struct kbase_sync_block *blk, uint32_t subq)
++{
++   return (volatile struct kbase_cs_sync64_slot *)(blk->sync_cpu +
++                                                   (size_t)subq *
++                                                      KBASE_SYNC_SLOT_STRIDE);
++}
++
++struct kbase_sync_block *
++kbase_sync_block_create(struct pan_kmod_dev *dev, struct pan_kmod_vm *vm,
++                        uint8_t group_handle)
++{
++   struct kbase_sync_block *blk = calloc(1, sizeof(*blk));
++   if (!blk) {
++      errno = ENOMEM;
++      return NULL;
++   }
++
++   if (pthread_mutex_init(&blk->kcpu_lock, NULL) != 0) {
++      free(blk);
++      return NULL;
++   }
++
++   bool is_csf_event = false;
++   struct pan_kmod_bo *bo =
++      kbase_kmod_bo_alloc_csf_event(dev, vm, 4096, &is_csf_event);
++   if (!bo) {
++      pthread_mutex_destroy(&blk->kcpu_lock);
++      free(blk);
++      return NULL;
++   }
++
++   void *cpu = pan_kmod_bo_mmap(bo, PROT_READ | PROT_WRITE, MAP_SHARED, NULL);
++   if (cpu == MAP_FAILED) {
++      pan_kmod_bo_put(bo);
++      pthread_mutex_destroy(&blk->kcpu_lock);
++      free(blk);
++      return NULL;
++   }
++
++   memset(cpu, 0, 4096);
++   __atomic_thread_fence(__ATOMIC_RELEASE);
++
++   p_atomic_set(&blk->refcnt, 1);
++   blk->dev = dev;
++   blk->group_handle = group_handle;
++   blk->sync_bo = bo;
++   blk->sync_cpu = (uint8_t *)cpu;
++   blk->sync_gpu_va = kbase_kmod_bo_gpu_va(bo);
++   blk->is_csf_event = is_csf_event;
++
++   if (is_csf_event) {
++      uint8_t kcpu_id = 0;
++      if (kbase_kmod_kcpu_queue_create(dev, &kcpu_id) == 0) {
++         blk->fence_kcpu_id = kcpu_id;
++         blk->has_fence_kcpu = true;
++      }
++   }
++
++   static bool logged_once = false;
++   if (!logged_once) {
++      logged_once = true;
++      mesa_logi("kbase: async sync block ready (csf_event=%d, fence_kcpu=%d)",
++                blk->is_csf_event ? 1 : 0,
++                blk->has_fence_kcpu ? (int)blk->fence_kcpu_id : -1);
++   }
++
++   return blk;
++}
++
++struct kbase_sync_block *
++kbase_sync_block_ref(struct kbase_sync_block *blk)
++{
++   if (blk)
++      p_atomic_inc(&blk->refcnt);
++   return blk;
++}
++
++void
++kbase_sync_block_destroy_kcpu(struct kbase_sync_block *blk)
++{
++   if (!blk)
++      return;
++
++   pthread_mutex_lock(&blk->kcpu_lock);
++   if (blk->has_fence_kcpu) {
++      (void)kbase_kmod_kcpu_queue_destroy(blk->dev, blk->fence_kcpu_id);
++      blk->has_fence_kcpu = false;
++   }
++   pthread_mutex_unlock(&blk->kcpu_lock);
++}
++
++void
++kbase_sync_block_unref(struct kbase_sync_block *blk)
++{
++   if (!blk || p_atomic_dec_return(&blk->refcnt) > 0)
++      return;
++
++   kbase_sync_block_destroy_kcpu(blk);
++
++   if (blk->sync_cpu) {
++      ASSERTED int ret = pan_kmod_bo_munmap(blk->sync_bo, blk->sync_cpu);
++      assert(!ret);
++      blk->sync_cpu = NULL;
++   }
++   if (blk->sync_bo) {
++      pan_kmod_bo_put(blk->sync_bo);
++      blk->sync_bo = NULL;
++   }
++
++   pthread_mutex_destroy(&blk->kcpu_lock);
++   free(blk);
++}
++
++uint8_t *
++kbase_sync_block_cpu(const struct kbase_sync_block *blk)
++{
++   return blk ? blk->sync_cpu : NULL;
++}
++
++uint64_t
++kbase_sync_block_gpu_va(const struct kbase_sync_block *blk)
++{
++   return blk ? blk->sync_gpu_va : 0;
++}
++
++bool
++kbase_sync_block_has_kcpu_fence(const struct kbase_sync_block *blk)
++{
++   return blk && blk->is_csf_event && blk->has_fence_kcpu;
++}
++
++/* =========================================================================
++ * Refcounted GPU completion fence
++ * ========================================================================= */
++
++struct kbase_gpu_fence *
++kbase_gpu_fence_create(void)
++{
++   struct kbase_gpu_fence *f = calloc(1, sizeof(*f));
++   if (!f) {
++      errno = ENOMEM;
++      return NULL;
++   }
++   p_atomic_set(&f->refcnt, 1);
++   return f;
++}
++
++struct kbase_gpu_fence *
++kbase_gpu_fence_ref(struct kbase_gpu_fence *fence)
++{
++   if (fence)
++      p_atomic_inc(&fence->refcnt);
++   return fence;
++}
++
++void
++kbase_gpu_fence_unref(struct kbase_gpu_fence *fence)
++{
++   if (!fence || p_atomic_dec_return(&fence->refcnt) > 0)
++      return;
++
++   for (uint32_t i = 0; i < fence->dep_count; i++)
++      kbase_sync_block_unref(fence->deps[i].block);
++   free(fence);
++}
++
++static bool
++dep_is_signaled(const struct kbase_gpu_dep *dep, bool *out_error)
++{
++   volatile struct kbase_cs_sync64_slot *slot =
++      sync_block_slot(dep->block, dep->subq);
++   uint64_t cur = __atomic_load_n(&slot->seqno, __ATOMIC_ACQUIRE);
++   if (cur < dep->target_seqno)
++      return false;
++
++   uint32_t err = __atomic_load_n(&slot->error, __ATOMIC_ACQUIRE);
++   if (err != 0 && out_error)
++      *out_error = true;
++   return true;
++}
++
++int
++kbase_gpu_fence_add_dep(struct kbase_gpu_fence *fence,
++                        struct kbase_sync_block *block, uint32_t subq,
++                        uint64_t target_seqno)
++{
++   if (!fence || !block || target_seqno == 0)
++      return 0;
++
++   /* Deduplicate by (block, subq), keeping the highest target seqno. */
++   for (uint32_t i = 0; i < fence->dep_count; i++) {
++      if (fence->deps[i].block == block && fence->deps[i].subq == subq) {
++         if (target_seqno > fence->deps[i].target_seqno) {
++            fence->deps[i].target_seqno = target_seqno;
++            __atomic_store_n(&fence->completed, false, __ATOMIC_RELEASE);
++         }
++         return 0;
++      }
++   }
++
++   /* Prune already-completed deps if at capacity. */
++   if (fence->dep_count >= KBASE_MAX_FENCE_DEPS) {
++      uint32_t dst = 0;
++      for (uint32_t i = 0; i < fence->dep_count; i++) {
++         bool err = false;
++         if (dep_is_signaled(&fence->deps[i], &err)) {
++            if (err)
++               fence->had_error = true;
++            kbase_sync_block_unref(fence->deps[i].block);
++         } else {
++            fence->deps[dst++] = fence->deps[i];
++         }
++      }
++      fence->dep_count = dst;
++   }
++
++   /* If still full (> 8 distinct in-flight queue/subqueue pairs), drain slot 0. */
++   if (fence->dep_count >= KBASE_MAX_FENCE_DEPS) {
++      struct kbase_gpu_fence *tmp = kbase_gpu_fence_create();
++      if (tmp) {
++         tmp->deps[0] = fence->deps[0];
++         tmp->deps[0].block = kbase_sync_block_ref(fence->deps[0].block);
++         tmp->dep_count = 1;
++         (void)kbase_gpu_fence_wait(tmp, INT64_MAX);
++         kbase_gpu_fence_unref(tmp);
++      }
++      kbase_sync_block_unref(fence->deps[0].block);
++      memmove(&fence->deps[0], &fence->deps[1],
++              (fence->dep_count - 1) * sizeof(fence->deps[0]));
++      fence->dep_count--;
++   }
++
++   fence->deps[fence->dep_count++] = (struct kbase_gpu_dep){
++      .block = kbase_sync_block_ref(block),
++      .subq = subq,
++      .target_seqno = target_seqno,
++   };
++   __atomic_store_n(&fence->completed, false, __ATOMIC_RELEASE);
++   return 0;
++}
++
++int
++kbase_gpu_fence_merge(struct kbase_gpu_fence *dst,
++                      const struct kbase_gpu_fence *src)
++{
++   if (!dst || !src)
++      return 0;
++
++   for (uint32_t i = 0; i < src->dep_count; i++) {
++      int ret = kbase_gpu_fence_add_dep(dst, src->deps[i].block,
++                                        src->deps[i].subq,
++                                        src->deps[i].target_seqno);
++      if (ret != 0)
++         return ret;
++   }
++   return 0;
++}
++
++uint32_t
++kbase_gpu_fence_dep_count(const struct kbase_gpu_fence *fence)
++{
++   return fence ? fence->dep_count : 0;
++}
++
++const struct kbase_gpu_dep *
++kbase_gpu_fence_get_dep(const struct kbase_gpu_fence *fence, uint32_t idx)
++{
++   if (!fence || idx >= fence->dep_count)
++      return NULL;
++   return &fence->deps[idx];
++}
++
++bool
++kbase_gpu_fence_is_signaled(struct kbase_gpu_fence *fence, bool *out_error)
++{
++   if (!fence || fence->dep_count == 0) {
++      if (out_error)
++         *out_error = false;
++      return true;
++   }
++
++   if (__atomic_load_n(&fence->completed, __ATOMIC_ACQUIRE)) {
++      if (out_error)
++         *out_error = __atomic_load_n(&fence->had_error, __ATOMIC_ACQUIRE);
++      return true;
++   }
++
++   bool had_err = false;
++   for (uint32_t i = 0; i < fence->dep_count; i++) {
++      if (!dep_is_signaled(&fence->deps[i], &had_err)) {
++         if (out_error)
++            *out_error = false;
++         return false;
++      }
++   }
++
++   if (had_err)
++      __atomic_store_n(&fence->had_error, true, __ATOMIC_RELEASE);
++   __atomic_store_n(&fence->completed, true, __ATOMIC_RELEASE);
++   if (out_error)
++      *out_error = had_err;
++   return true;
++}
++
++int
++kbase_gpu_fence_wait(struct kbase_gpu_fence *fence, int64_t deadline_ns)
++{
++   if (!fence || fence->dep_count == 0)
++      return 0;
++
++   unsigned spins = 0;
++
++   for (;;) {
++      bool had_err = false;
++      if (kbase_gpu_fence_is_signaled(fence, &had_err)) {
++         if (had_err) {
++            mesa_loge("kbase: GPU fence completed with CS error");
++            errno = EIO;
++            return -1;
++         }
++         return 0;
++      }
++
++      for (uint32_t i = 0; i < fence->dep_count; i++) {
++         struct kbase_sync_block *blk = fence->deps[i].block;
++         if (kbase_kmod_csf_group_has_error(blk->dev, blk->group_handle)) {
++            errno = EIO;
++            return -1;
++         }
++      }
++
++      if (deadline_ns <= 0 ||
++          (deadline_ns != INT64_MAX && os_time_get_nano() >= deadline_ns)) {
++         errno = ETIME;
++         return -1;
++      }
++
++      if (spins < 512) {
++         spins++;
++#if defined(__aarch64__)
++         __asm__ volatile("yield" ::: "memory");
++#endif
++      } else if (spins < 1024) {
++         spins++;
++         sched_yield();
++      } else {
++         usleep(50);
++      }
++   }
++}
++
++int
++kbase_gpu_fence_export_sync_file(struct kbase_gpu_fence *fence, int *out_fd)
++{
++   if (!out_fd) {
++      errno = EINVAL;
++      return -1;
++   }
++
++   bool had_err = false;
++   if (!fence || kbase_gpu_fence_is_signaled(fence, &had_err)) {
++      *out_fd = -1;
++      return 0;
++   }
++
++   /* Gather still-pending dependencies and verify all share one kctx with
++    * BASE_MEM_CSF_EVENT backing so KCPU CQS_WAIT_OPERATION + FENCE_SIGNAL can
++    * mint a real kernel sync_file fd without stalling the CPU.
++    */
++   uint64_t addrs[KBASE_MAX_FENCE_DEPS];
++   uint64_t gt_vals[KBASE_MAX_FENCE_DEPS];
++   uint32_t nr = 0;
++   struct kbase_sync_block *kcpu_blk = NULL;
++   bool can_kcpu = true;
++
++   for (uint32_t i = 0; i < fence->dep_count; i++) {
++      const struct kbase_gpu_dep *d = &fence->deps[i];
++      if (dep_is_signaled(d, &had_err))
++         continue;
++
++      if (!d->block->is_csf_event || !d->block->has_fence_kcpu) {
++         can_kcpu = false;
++         break;
++      }
++      if (!kcpu_blk) {
++         kcpu_blk = d->block;
++      } else if (d->block->dev != kcpu_blk->dev) {
++         can_kcpu = false;
++         break;
++      }
++
++      addrs[nr] = d->block->sync_gpu_va + (uint64_t)d->subq * KBASE_SYNC_SLOT_STRIDE;
++      gt_vals[nr] = d->target_seqno - 1;
++      nr++;
++   }
++
++   if (nr == 0) {
++      *out_fd = -1;
++      return 0;
++   }
++
++   if (can_kcpu && kcpu_blk) {
++      int fd = -1;
++      int ret = -1;
++      pthread_mutex_lock(&kcpu_blk->kcpu_lock);
++      if (kcpu_blk->has_fence_kcpu) {
++         ret = kbase_kmod_kcpu_export_cqs_fence(
++            kcpu_blk->dev, kcpu_blk->fence_kcpu_id, addrs, gt_vals, nr, &fd);
++      }
++      pthread_mutex_unlock(&kcpu_blk->kcpu_lock);
++
++      if (ret == 0 && fd >= 0) {
++         static bool logged_export = false;
++         if (!logged_export) {
++            logged_export = true;
++            mesa_logi("kbase: exported real KCPU sync_file fd=%d (nr_objs=%u)",
++                      fd, nr);
++         }
++         *out_fd = fd;
++         return 0;
++      }
++
++      static bool logged_fallback = false;
++      if (!logged_fallback) {
++         logged_fallback = true;
++         mesa_logw("kbase: KCPU CQS->sync_file export unavailable (%s); "
++                   "falling back to GPU fence wait",
++                   strerror(errno));
++      }
++   }
++
++   /* Safe fallback: wait for GPU completion and return signaled fd (-1). */
++   int wret = kbase_gpu_fence_wait(fence, INT64_MAX);
++   if (wret != 0)
++      return -1;
++
++   *out_fd = -1;
++   return 0;
++}
++
++/* =========================================================================
++ * Syncobj table & util_sync_provider implementation
++ * ========================================================================= */
++
+ static inline struct kbase_sync_table *
+ sync_table(struct util_sync_provider *p)
+ {
+@@ -61,24 +560,133 @@ lookup_locked(struct kbase_sync_table *t, uint32_t handle)
+    return slot ? *slot : NULL;
+ }
+ 
+-static bool
+-syncobj_is_ready_locked(struct kbase_syncobj *obj, uint64_t point)
++static void
++syncobj_clear_tl_locked(struct kbase_syncobj *obj)
+ {
+-   if (obj->sync_file_fd >= 0) {
+-      if (sync_wait(obj->sync_file_fd, 0) == 0) {
+-         close(obj->sync_file_fd);
+-         obj->sync_file_fd = -1;
+-         if (obj->value == 0)
++   for (uint32_t i = 0; i < obj->tl_count; i++)
++      kbase_gpu_fence_unref(obj->tl_entries[i].fence);
++   obj->tl_count = 0;
++}
++
++static int
++syncobj_add_tl_locked(struct kbase_syncobj *obj, uint64_t point,
++                      struct kbase_gpu_fence *fence)
++{
++   if (point <= obj->value)
++      return 0;
++
++   /* Replace or merge if same point already exists. */
++   for (uint32_t i = 0; i < obj->tl_count; i++) {
++      if (obj->tl_entries[i].point == point) {
++         kbase_gpu_fence_unref(obj->tl_entries[i].fence);
++         obj->tl_entries[i].fence = kbase_gpu_fence_ref(fence);
++         return 0;
++      }
++   }
++
++   if (obj->tl_count == obj->tl_cap) {
++      uint32_t new_cap = obj->tl_cap ? obj->tl_cap * 2 : 4;
++      struct kbase_timeline_entry *n =
++         realloc(obj->tl_entries, new_cap * sizeof(*n));
++      if (!n) {
++         errno = ENOMEM;
++         return -1;
++      }
++      obj->tl_entries = n;
++      obj->tl_cap = new_cap;
++   }
++
++   obj->tl_entries[obj->tl_count++] = (struct kbase_timeline_entry){
++      .point = point,
++      .fence = kbase_gpu_fence_ref(fence),
++   };
++   return 0;
++}
++
++static void
++syncobj_poll_locked(struct kbase_syncobj *obj)
++{
++   if (obj->sync_file_fd >= 0 && sync_wait(obj->sync_file_fd, 0) == 0) {
++      close(obj->sync_file_fd);
++      obj->sync_file_fd = -1;
++      if (obj->gpu_fence == NULL && obj->value == 0)
++         obj->value = 1;
++   }
++
++   if (obj->gpu_fence) {
++      bool err = false;
++      if (kbase_gpu_fence_is_signaled(obj->gpu_fence, &err)) {
++         kbase_gpu_fence_unref(obj->gpu_fence);
++         obj->gpu_fence = NULL;
++         if (obj->sync_file_fd < 0 && obj->value == 0)
+             obj->value = 1;
+-      } else {
+-         return false;
+       }
+    }
+ 
+-   if (point == 0)
+-      return obj->value > 0;
++   if (obj->tl_count > 0) {
++      uint32_t dst = 0;
++      for (uint32_t i = 0; i < obj->tl_count; i++) {
++         bool err = false;
++         if (obj->tl_entries[i].point <= obj->value ||
++             kbase_gpu_fence_is_signaled(obj->tl_entries[i].fence, &err)) {
++            if (obj->tl_entries[i].point > obj->value)
++               obj->value = obj->tl_entries[i].point;
++            kbase_gpu_fence_unref(obj->tl_entries[i].fence);
++         } else {
++            obj->tl_entries[dst++] = obj->tl_entries[i];
++         }
++      }
++      obj->tl_count = dst;
++   }
++}
++
++static struct kbase_gpu_fence *
++syncobj_find_tl_fence_locked(const struct kbase_syncobj *obj, uint64_t point)
++{
++   struct kbase_gpu_fence *best = NULL;
++   uint64_t best_pt = UINT64_MAX;
++
++   for (uint32_t i = 0; i < obj->tl_count; i++) {
++      if (point == 0) {
++         /* src_point == 0: take highest pending timeline point. */
++         if (!best || obj->tl_entries[i].point > best_pt) {
++            best = obj->tl_entries[i].fence;
++            best_pt = obj->tl_entries[i].point;
++         }
++      } else if (obj->tl_entries[i].point >= point &&
++                 obj->tl_entries[i].point < best_pt) {
++         best = obj->tl_entries[i].fence;
++         best_pt = obj->tl_entries[i].point;
++      }
++   }
++   return best;
++}
++
++static bool
++syncobj_is_ready_locked(struct kbase_syncobj *obj, uint64_t point,
++                        bool wait_available)
++{
++   syncobj_poll_locked(obj);
++
++   if (point == 0) {
++      if (wait_available)
++         return obj->value > 0 || obj->gpu_fence != NULL ||
++                obj->sync_file_fd >= 0 || obj->tl_count > 0;
++      return obj->value > 0 && obj->gpu_fence == NULL &&
++             obj->sync_file_fd < 0;
++   }
++
++   if (obj->value >= point)
++      return true;
++
++   if (wait_available) {
++      for (uint32_t i = 0; i < obj->tl_count; i++) {
++         if (obj->tl_entries[i].point >= point)
++            return true;
++      }
++   }
+ 
+-   return obj->value >= point;
++   return false;
+ }
+ 
+ static int
+@@ -136,6 +744,9 @@ kbase_sync_destroy(struct util_sync_provider *p, uint32_t handle)
+ 
+    if (obj->sync_file_fd >= 0)
+       close(obj->sync_file_fd);
++   kbase_gpu_fence_unref(obj->gpu_fence);
++   syncobj_clear_tl_locked(obj);
++   free(obj->tl_entries);
+    free(obj);
+    return 0;
+ }
+@@ -187,12 +798,12 @@ kbase_sync_import_sync_file(struct util_sync_provider *p, uint32_t handle,
+ 
+    if (obj->sync_file_fd >= 0)
+       close(obj->sync_file_fd);
++   kbase_gpu_fence_unref(obj->gpu_fence);
++   obj->gpu_fence = NULL;
++   syncobj_clear_tl_locked(obj);
+ 
+    obj->sync_file_fd = dup_fd;
+-   if (dup_fd < 0)
+-      obj->value = 1;
+-   else
+-      obj->value = 0;
++   obj->value = (dup_fd < 0) ? 1 : 0;
+ 
+    pthread_cond_broadcast(&t->cond);
+    pthread_mutex_unlock(&t->lock);
+@@ -213,6 +824,8 @@ kbase_sync_export_sync_file(struct util_sync_provider *p, uint32_t handle,
+       return -1;
+    }
+ 
++   syncobj_poll_locked(obj);
++
+    if (obj->sync_file_fd >= 0) {
+       int dup_fd = os_dupfd_cloexec(obj->sync_file_fd);
+       pthread_mutex_unlock(&t->lock);
+@@ -222,10 +835,20 @@ kbase_sync_export_sync_file(struct util_sync_provider *p, uint32_t handle,
+       return 0;
+    }
+ 
++   struct kbase_gpu_fence *fence = obj->gpu_fence;
++   if (!fence && obj->tl_count > 0)
++      fence = syncobj_find_tl_fence_locked(obj, 0);
++
++   if (fence) {
++      kbase_gpu_fence_ref(fence);
++      pthread_mutex_unlock(&t->lock);
++
++      int ret = kbase_gpu_fence_export_sync_file(fence, out_sync_file_fd);
++      kbase_gpu_fence_unref(fence);
++      return ret;
++   }
++
+    if (obj->value > 0) {
+-      /* Already signaled: in Vulkan/Android WSI, fd == -1 represents an
+-       * already-signaled sync_file fence.
+-       */
+       pthread_mutex_unlock(&t->lock);
+       *out_sync_file_fd = -1;
+       return 0;
+@@ -254,6 +877,9 @@ kbase_sync_reset(struct util_sync_provider *p, const uint32_t *handles,
+          close(obj->sync_file_fd);
+          obj->sync_file_fd = -1;
+       }
++      kbase_gpu_fence_unref(obj->gpu_fence);
++      obj->gpu_fence = NULL;
++      syncobj_clear_tl_locked(obj);
+       obj->value = 0;
+    }
+    pthread_mutex_unlock(&t->lock);
+@@ -278,6 +904,8 @@ kbase_sync_signal(struct util_sync_provider *p, const uint32_t *handles,
+          close(obj->sync_file_fd);
+          obj->sync_file_fd = -1;
+       }
++      kbase_gpu_fence_unref(obj->gpu_fence);
++      obj->gpu_fence = NULL;
+       obj->value = MAX2(obj->value, (uint64_t)1);
+    }
+    pthread_cond_broadcast(&t->cond);
+@@ -304,8 +932,10 @@ kbase_sync_timeline_signal(struct util_sync_provider *p,
+          close(obj->sync_file_fd);
+          obj->sync_file_fd = -1;
+       }
+-      if (points[i] > obj->value)
++      if (points[i] > obj->value) {
+          obj->value = points[i];
++         syncobj_poll_locked(obj);
++      }
+    }
+    pthread_cond_broadcast(&t->cond);
+    pthread_mutex_unlock(&t->lock);
+@@ -320,6 +950,7 @@ kbase_sync_wait_common(struct util_sync_provider *p, uint32_t *handles,
+ {
+    struct kbase_sync_table *t = sync_table(p);
+    const bool wait_all = (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL) != 0;
++   const bool wait_avail = (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE) != 0;
+ 
+    if (num_handles == 0)
+       return 0;
+@@ -331,24 +962,34 @@ kbase_sync_wait_common(struct util_sync_provider *p, uint32_t *handles,
+       bool any_ready = false;
+       uint32_t first_idx = 0;
+       int pending_fd = -1;
++      struct kbase_gpu_fence *pending_gpu = NULL;
+ 
+       for (unsigned i = 0; i < num_handles; i++) {
+          struct kbase_syncobj *obj = lookup_locked(t, handles[i]);
+          if (!obj) {
++            if (pending_fd >= 0)
++               close(pending_fd);
++            kbase_gpu_fence_unref(pending_gpu);
+             pthread_mutex_unlock(&t->lock);
+             errno = ENOENT;
+             return -1;
+          }
+ 
+          uint64_t pt = points ? points[i] : 0;
+-         if (syncobj_is_ready_locked(obj, pt)) {
++         if (syncobj_is_ready_locked(obj, pt, wait_avail)) {
+             if (!any_ready) {
+                any_ready = true;
+                first_idx = i;
+             }
+          } else {
+             all_ready = false;
+-            if (obj->sync_file_fd >= 0 && pending_fd < 0)
++            if (!wait_avail && !pending_gpu) {
++               struct kbase_gpu_fence *f =
++                  pt == 0 ? obj->gpu_fence : syncobj_find_tl_fence_locked(obj, pt);
++               if (f)
++                  pending_gpu = kbase_gpu_fence_ref(f);
++            }
++            if (!wait_avail && obj->sync_file_fd >= 0 && pending_fd < 0)
+                pending_fd = os_dupfd_cloexec(obj->sync_file_fd);
+          }
+       }
+@@ -356,6 +997,7 @@ kbase_sync_wait_common(struct util_sync_provider *p, uint32_t *handles,
+       if ((wait_all && all_ready) || (!wait_all && any_ready)) {
+          if (pending_fd >= 0)
+             close(pending_fd);
++         kbase_gpu_fence_unref(pending_gpu);
+          if (first_signaled)
+             *first_signaled = wait_all ? 0 : first_idx;
+          pthread_mutex_unlock(&t->lock);
+@@ -363,19 +1005,40 @@ kbase_sync_wait_common(struct util_sync_provider *p, uint32_t *handles,
+       }
+ 
+       int64_t now = os_time_get_nano();
+-      if (timeout_nsec <= 0 || now >= timeout_nsec) {
++      if (timeout_nsec <= 0 || (timeout_nsec != INT64_MAX && now >= timeout_nsec)) {
+          if (pending_fd >= 0)
+             close(pending_fd);
++         kbase_gpu_fence_unref(pending_gpu);
+          pthread_mutex_unlock(&t->lock);
+          errno = ETIME;
+          return -1;
+       }
+ 
++      if (pending_gpu) {
++         if (pending_fd >= 0)
++            close(pending_fd);
++         int64_t slice_deadline = timeout_nsec;
++         if (num_handles > 1 && !wait_all) {
++            int64_t short_dl = now + 2000000ll;
++            if (short_dl < slice_deadline)
++               slice_deadline = short_dl;
++         }
++         pthread_mutex_unlock(&t->lock);
++         int wret = kbase_gpu_fence_wait(pending_gpu, slice_deadline);
++         int werr = errno;
++         kbase_gpu_fence_unref(pending_gpu);
++         if (wret != 0 && werr == EIO) {
++            errno = EIO;
++            return -1;
++         }
++         pthread_mutex_lock(&t->lock);
++         continue;
++      }
++
+       if (pending_fd >= 0) {
+-         /* Poll kernel sync_file briefly outside the mutex so signalers
+-          * cannot deadlock and timeouts remain responsive.
+-          */
+-         int64_t rem_ms = (timeout_nsec - now + 999999ll) / 1000000ll;
++         int64_t rem_ms = (timeout_nsec == INT64_MAX)
++                             ? 10
++                             : (timeout_nsec - now + 999999ll) / 1000000ll;
+          int poll_ms = (int)MIN2(rem_ms, (int64_t)10);
+          pthread_mutex_unlock(&t->lock);
+          sync_wait(pending_fd, poll_ms);
+@@ -393,13 +1056,10 @@ kbase_sync_wait_common(struct util_sync_provider *p, uint32_t *handles,
+          };
+ 
+          int rc = pthread_cond_timedwait(&t->cond, &t->lock, &ts);
+-         if (rc == ETIMEDOUT) {
+-            /* Re-check once on loop exit only if really past timeout. */
+-            if (os_time_get_nano() >= timeout_nsec) {
+-               pthread_mutex_unlock(&t->lock);
+-               errno = ETIME;
+-               return -1;
+-            }
++         if (rc == ETIMEDOUT && os_time_get_nano() >= timeout_nsec) {
++            pthread_mutex_unlock(&t->lock);
++            errno = ETIME;
++            return -1;
+          }
+       }
+    }
+@@ -439,12 +1099,7 @@ kbase_sync_query(struct util_sync_provider *p, uint32_t *handles,
+          errno = ENOENT;
+          return -1;
+       }
+-      if (obj->sync_file_fd >= 0 && sync_wait(obj->sync_file_fd, 0) == 0) {
+-         close(obj->sync_file_fd);
+-         obj->sync_file_fd = -1;
+-         if (obj->value == 0)
+-            obj->value = 1;
+-      }
++      syncobj_poll_locked(obj);
+       points[i] = obj->value;
+    }
+    pthread_mutex_unlock(&t->lock);
+@@ -468,6 +1123,8 @@ kbase_sync_transfer(struct util_sync_provider *p, uint32_t dst_handle,
+       return -1;
+    }
+ 
++   syncobj_poll_locked(src);
++
+    int dup_fd = -1;
+    if (src->sync_file_fd >= 0) {
+       dup_fd = os_dupfd_cloexec(src->sync_file_fd);
+@@ -477,6 +1134,14 @@ kbase_sync_transfer(struct util_sync_provider *p, uint32_t dst_handle,
+       }
+    }
+ 
++   struct kbase_gpu_fence *src_fence = NULL;
++   if (src_point == 0) {
++      src_fence = src->gpu_fence ? src->gpu_fence
++                                 : syncobj_find_tl_fence_locked(src, 0);
++   } else if (src->value < src_point) {
++      src_fence = syncobj_find_tl_fence_locked(src, src_point);
++   }
++
+    if (dst_point > 0) {
+       if (dup_fd >= 0) {
+          if (dst->sync_file_fd >= 0) {
+@@ -492,13 +1157,26 @@ kbase_sync_transfer(struct util_sync_provider *p, uint32_t dst_handle,
+             dst->sync_file_fd = dup_fd;
+          }
+       }
+-      if (syncobj_is_ready_locked(src, src_point) && dst_point > dst->value)
++      if (src_fence) {
++         if (syncobj_add_tl_locked(dst, dst_point, src_fence) != 0) {
++            pthread_mutex_unlock(&t->lock);
++            return -1;
++         }
++      } else if (syncobj_is_ready_locked(src, src_point, false) &&
++                 dst_point > dst->value) {
+          dst->value = dst_point;
++         syncobj_poll_locked(dst);
++      }
+    } else {
+       if (dst->sync_file_fd >= 0)
+          close(dst->sync_file_fd);
++      kbase_gpu_fence_unref(dst->gpu_fence);
+       dst->sync_file_fd = dup_fd;
+-      dst->value = syncobj_is_ready_locked(src, src_point) ? 1 : 0;
++      dst->gpu_fence = kbase_gpu_fence_ref(src_fence);
++      dst->value =
++         (!src_fence && dup_fd < 0 && syncobj_is_ready_locked(src, src_point, false))
++            ? 1
++            : 0;
+    }
+ 
+    pthread_cond_broadcast(&t->cond);
+@@ -506,6 +1184,118 @@ kbase_sync_transfer(struct util_sync_provider *p, uint32_t dst_handle,
+    return 0;
+ }
+ 
++int
++kbase_sync_attach_gpu_fence(struct pan_kmod_dev *dev, uint32_t handle,
++                            uint64_t point, struct kbase_gpu_fence *fence)
++{
++   struct kbase_sync_table *t = sync_table(dev->sync_ops);
++
++   pthread_mutex_lock(&t->lock);
++   struct kbase_syncobj *obj = lookup_locked(t, handle);
++   if (!obj) {
++      pthread_mutex_unlock(&t->lock);
++      errno = ENOENT;
++      return -1;
++   }
++
++   bool err = false;
++   bool already_done = !fence || kbase_gpu_fence_is_signaled(fence, &err);
++
++   if (point == 0) {
++      if (obj->sync_file_fd >= 0) {
++         close(obj->sync_file_fd);
++         obj->sync_file_fd = -1;
++      }
++      kbase_gpu_fence_unref(obj->gpu_fence);
++      if (already_done) {
++         obj->gpu_fence = NULL;
++         obj->value = 1;
++      } else {
++         obj->gpu_fence = kbase_gpu_fence_ref(fence);
++         obj->value = 0;
++      }
++   } else {
++      if (already_done) {
++         if (point > obj->value) {
++            obj->value = point;
++            syncobj_poll_locked(obj);
++         }
++      } else {
++         if (syncobj_add_tl_locked(obj, point, fence) != 0) {
++            pthread_mutex_unlock(&t->lock);
++            return -1;
++         }
++      }
++   }
++
++   pthread_cond_broadcast(&t->cond);
++   pthread_mutex_unlock(&t->lock);
++   return 0;
++}
++
++int
++kbase_sync_inspect_wait(struct pan_kmod_dev *dev, uint32_t handle,
++                        uint64_t point, bool is_timeline,
++                        struct kbase_gpu_fence **out_gpu_fence,
++                        int *out_sync_fd, bool *out_needs_cpu_wait)
++{
++   struct kbase_sync_table *t = sync_table(dev->sync_ops);
++
++   *out_gpu_fence = NULL;
++   *out_sync_fd = -1;
++   *out_needs_cpu_wait = false;
++
++   pthread_mutex_lock(&t->lock);
++   struct kbase_syncobj *obj = lookup_locked(t, handle);
++   if (!obj) {
++      pthread_mutex_unlock(&t->lock);
++      errno = ENOENT;
++      return -1;
++   }
++
++   syncobj_poll_locked(obj);
++
++   if (!is_timeline) {
++      if (obj->sync_file_fd >= 0) {
++         int dup_fd = os_dupfd_cloexec(obj->sync_file_fd);
++         pthread_mutex_unlock(&t->lock);
++         if (dup_fd < 0)
++            return -1;
++         *out_sync_fd = dup_fd;
++         return 0;
++      }
++      if (obj->gpu_fence) {
++         *out_gpu_fence = kbase_gpu_fence_ref(obj->gpu_fence);
++         pthread_mutex_unlock(&t->lock);
++         return 0;
++      }
++      if (obj->value > 0) {
++         pthread_mutex_unlock(&t->lock);
++         return 0;
++      }
++      *out_needs_cpu_wait = true;
++      pthread_mutex_unlock(&t->lock);
++      return 0;
++   }
++
++   /* Timeline semaphore wait on target point. */
++   if (obj->value >= point) {
++      pthread_mutex_unlock(&t->lock);
++      return 0;
++   }
++
++   struct kbase_gpu_fence *f = syncobj_find_tl_fence_locked(obj, point);
++   if (f) {
++      *out_gpu_fence = kbase_gpu_fence_ref(f);
++      pthread_mutex_unlock(&t->lock);
++      return 0;
++   }
++
++   *out_needs_cpu_wait = true;
++   pthread_mutex_unlock(&t->lock);
++   return 0;
++}
++
+ static void
+ kbase_sync_table_unref(struct kbase_sync_table *t)
+ {
+@@ -518,6 +1308,9 @@ kbase_sync_table_unref(struct kbase_sync_table *t)
+       if (slot && *slot) {
+          if ((*slot)->sync_file_fd >= 0)
+             close((*slot)->sync_file_fd);
++         kbase_gpu_fence_unref((*slot)->gpu_fence);
++         syncobj_clear_tl_locked(*slot);
++         free((*slot)->tl_entries);
+          free(*slot);
+          *slot = NULL;
+       }
+diff --git a/src/panfrost/lib/kmod/kbase_sync_provider.h b/src/panfrost/lib/kmod/kbase_sync_provider.h
+index 1349125..4d06893 100644
+--- a/src/panfrost/lib/kmod/kbase_sync_provider.h
++++ b/src/panfrost/lib/kmod/kbase_sync_provider.h
+@@ -5,6 +5,7 @@
+ 
+ #pragma once
+ 
++#include <stdbool.h>
+ #include <stdint.h>
+ 
+ #include "util/u_sync_provider.h"
+@@ -13,8 +14,59 @@
+ extern "C" {
+ #endif
+ 
++#define KBASE_SYNC_SLOT_STRIDE 64
++#define KBASE_MAX_FENCE_DEPS   8
++
++struct pan_kmod_dev;
++struct pan_kmod_vm;
++struct kbase_sync_block;
++struct kbase_gpu_fence;
++
++struct kbase_gpu_dep {
++   struct kbase_sync_block *block;
++   uint32_t subq;
++   uint64_t target_seqno;
++};
++
+ struct util_sync_provider *kbase_sync_provider_create(void);
+ 
++struct kbase_sync_block *
++kbase_sync_block_create(struct pan_kmod_dev *dev, struct pan_kmod_vm *vm,
++                        uint8_t group_handle);
++struct kbase_sync_block *kbase_sync_block_ref(struct kbase_sync_block *blk);
++void kbase_sync_block_unref(struct kbase_sync_block *blk);
++void kbase_sync_block_destroy_kcpu(struct kbase_sync_block *blk);
++
++uint8_t *kbase_sync_block_cpu(const struct kbase_sync_block *blk);
++uint64_t kbase_sync_block_gpu_va(const struct kbase_sync_block *blk);
++bool kbase_sync_block_has_kcpu_fence(const struct kbase_sync_block *blk);
++
++struct kbase_gpu_fence *kbase_gpu_fence_create(void);
++struct kbase_gpu_fence *kbase_gpu_fence_ref(struct kbase_gpu_fence *fence);
++void kbase_gpu_fence_unref(struct kbase_gpu_fence *fence);
++
++int kbase_gpu_fence_add_dep(struct kbase_gpu_fence *fence,
++                            struct kbase_sync_block *block, uint32_t subq,
++                            uint64_t target_seqno);
++int kbase_gpu_fence_merge(struct kbase_gpu_fence *dst,
++                          const struct kbase_gpu_fence *src);
++uint32_t kbase_gpu_fence_dep_count(const struct kbase_gpu_fence *fence);
++const struct kbase_gpu_dep *
++kbase_gpu_fence_get_dep(const struct kbase_gpu_fence *fence, uint32_t idx);
++
++bool kbase_gpu_fence_is_signaled(struct kbase_gpu_fence *fence,
++                                 bool *out_error);
++int kbase_gpu_fence_wait(struct kbase_gpu_fence *fence, int64_t deadline_ns);
++int kbase_gpu_fence_export_sync_file(struct kbase_gpu_fence *fence,
++                                     int *out_fd);
++
++int kbase_sync_attach_gpu_fence(struct pan_kmod_dev *dev, uint32_t handle,
++                                uint64_t point, struct kbase_gpu_fence *fence);
++int kbase_sync_inspect_wait(struct pan_kmod_dev *dev, uint32_t handle,
++                            uint64_t point, bool is_timeline,
++                            struct kbase_gpu_fence **out_gpu_fence,
++                            int *out_sync_fd, bool *out_needs_cpu_wait);
++
+ #if defined(__cplusplus)
+ } /* extern "C" */
+ #endif
+diff --git a/src/panfrost/vulkan/csf/panvk_queue.h b/src/panfrost/vulkan/csf/panvk_queue.h
+index cc4d2ce..f0b2c75 100644
+--- a/src/panfrost/vulkan/csf/panvk_queue.h
++++ b/src/panfrost/vulkan/csf/panvk_queue.h
+@@ -97,9 +97,7 @@ struct panvk_gpu_queue {
+ #ifdef HAVE_PAN_KMOD_KBASE
+    struct {
+       struct kbase_csf_queue *queues[PANVK_SUBQUEUE_COUNT];
+-      struct pan_kmod_bo *sync_bo;
+-      uint8_t *sync_cpu;
+-      uint64_t sync_gpu_va;
++      struct kbase_sync_block *sync_block;
+       uint64_t next_seqno[PANVK_SUBQUEUE_COUNT];
+    } kbase;
+ #endif
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+index c382c9a..5b9ad4d 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+@@ -9,6 +9,8 @@
+ #include <sched.h>
+ #include <unistd.h>
+ #include "drm-uapi/mali_kbase_ioctl.h"
++#include "kmod/kbase_sync_provider.h"
++#include "util/libsync.h"
+ #include "util/os_time.h"
+ #endif
+ 
+@@ -398,18 +400,114 @@ get_resource_mask(enum panvk_subqueue_id subqueue)
+ 
+ #ifdef HAVE_PAN_KMOD_KBASE
+ #define KBASE_CSF_RINGBUF_SIZE (64 * 1024)
+-#define KBASE_SYNC_STRIDE      64
+ 
+ static inline volatile struct panvk_cs_sync64 *
+ kbase_sync_slot(struct panvk_gpu_queue *queue, uint32_t subq)
+ {
+-   return (volatile struct panvk_cs_sync64 *)(queue->kbase.sync_cpu +
+-                                              (size_t)subq * KBASE_SYNC_STRIDE);
++   return (volatile struct panvk_cs_sync64 *)(
++      kbase_sync_block_cpu(queue->kbase.sync_block) +
++      (size_t)subq * KBASE_SYNC_SLOT_STRIDE);
++}
++
++static VkResult
++kbase_wait_subqueues(struct panvk_device *dev, struct panvk_gpu_queue *queue,
++                     uint32_t subq_mask,
++                     const uint64_t target_seqno[PANVK_SUBQUEUE_COUNT])
++{
++   if (!subq_mask || !queue->kbase.sync_block)
++      return VK_SUCCESS;
++
++   const int64_t deadline = os_time_get_nano() + 10000000000ll;
++   unsigned spins = 0;
++
++   for (;;) {
++      bool all_done = true;
++
++      u_foreach_bit(i, subq_mask) {
++         volatile struct panvk_cs_sync64 *slot = kbase_sync_slot(queue, i);
++         uint64_t cur = __atomic_load_n(&slot->seqno, __ATOMIC_ACQUIRE);
++         if (cur < target_seqno[i]) {
++            all_done = false;
++            break;
++         }
++      }
++
++      if (all_done) {
++         u_foreach_bit(i, subq_mask) {
++            volatile struct panvk_cs_sync64 *slot = kbase_sync_slot(queue, i);
++            uint32_t err = __atomic_load_n(&slot->error, __ATOMIC_ACQUIRE);
++            if (err != 0) {
++               mesa_loge("kbase: subqueue %u completed with CS error=0x%x "
++                         "(csg=%u)",
++                         i, err, queue->group_handle);
++               return vk_queue_set_lost(&queue->vk,
++                                        "kbase CS subqueue %u error 0x%x", i,
++                                        err);
++            }
++         }
++         return VK_SUCCESS;
++      }
++
++      if (kbase_kmod_csf_group_has_error(dev->kmod.dev,
++                                         (uint8_t)queue->group_handle)) {
++         return vk_queue_set_lost(&queue->vk, "kbase CSG %u fatal error",
++                                  queue->group_handle);
++      }
++
++      if (os_time_get_nano() >= deadline) {
++         u_foreach_bit(i, subq_mask) {
++            uint64_t ins = 0, ext = 0;
++            uint32_t act = 0;
++            volatile struct panvk_cs_sync64 *slot = kbase_sync_slot(queue, i);
++            kbase_kmod_csf_queue_get_state(queue->kbase.queues[i], &ins, &ext,
++                                           &act);
++            mesa_loge("kbase: timeout csg=%u subq=%u seqno=%" PRIu64 "/%" PRIu64
++                      " err=0x%x ins=%" PRIu64 " ext=%" PRIu64 " act=0x%x",
++                      queue->group_handle, i,
++                      __atomic_load_n(&slot->seqno, __ATOMIC_ACQUIRE),
++                      target_seqno[i],
++                      __atomic_load_n(&slot->error, __ATOMIC_ACQUIRE), ins, ext,
++                      act);
++         }
++         return vk_queue_set_lost(&queue->vk, "kbase CSG %u GPU submit timeout",
++                                  queue->group_handle);
++      }
++
++      if (spins < 512) {
++         spins++;
++#if defined(__aarch64__)
++         __asm__ volatile("yield" ::: "memory");
++#endif
++      } else if (spins < 1024) {
++         spins++;
++         sched_yield();
++      } else {
++         usleep(50);
++      }
++   }
+ }
+ 
+ static void
+ kbase_cleanup_queues(struct panvk_gpu_queue *queue)
+ {
++   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
++
++   /* Drain any in-flight async GPU work before tearing down CSF queues and
++    * KCPU fence queues so no command touches sync_bo after teardown.
++    */
++   if (queue->kbase.sync_block) {
++      uint32_t active_mask = 0;
++      for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
++         if (queue->kbase.queues[i] && queue->kbase.next_seqno[i] > 0)
++            active_mask |= BITFIELD_BIT(i);
++      }
++      if (active_mask)
++         (void)kbase_wait_subqueues(dev, queue, active_mask,
++                                    queue->kbase.next_seqno);
++
++      kbase_sync_block_destroy_kcpu(queue->kbase.sync_block);
++   }
++
+    for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
+       if (queue->kbase.queues[i]) {
+          kbase_kmod_csf_queue_destroy(queue->kbase.queues[i]);
+@@ -417,18 +515,10 @@ kbase_cleanup_queues(struct panvk_gpu_queue *queue)
+       }
+    }
+ 
+-   if (queue->kbase.sync_cpu) {
+-      ASSERTED int ret =
+-         pan_kmod_bo_munmap(queue->kbase.sync_bo, queue->kbase.sync_cpu);
+-      assert(!ret);
+-      queue->kbase.sync_cpu = NULL;
+-   }
+-
+-   if (queue->kbase.sync_bo) {
+-      pan_kmod_bo_put(queue->kbase.sync_bo);
+-      queue->kbase.sync_bo = NULL;
++   if (queue->kbase.sync_block) {
++      kbase_sync_block_unref(queue->kbase.sync_block);
++      queue->kbase.sync_block = NULL;
+    }
+-   queue->kbase.sync_gpu_va = 0;
+ }
+ 
+ static VkResult
+@@ -436,29 +526,11 @@ kbase_init_queues(struct panvk_gpu_queue *queue)
+ {
+    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+ 
+-   /* Allocate GPU-uncached + CPU write-combine BO holding per-subqueue 64B
+-    * completion sync objects so SYNC_ADD64(SYSTEM) updates are visible to CPU
+-    * immediately without cache maintenance ioctls.
+-    */
+-   queue->kbase.sync_bo = pan_kmod_bo_alloc(dev->kmod.dev, dev->kmod.vm, 4096,
+-                                            PAN_KMOD_BO_FLAG_GPU_UNCACHED);
+-   if (!queue->kbase.sync_bo)
++   queue->kbase.sync_block = kbase_sync_block_create(
++      dev->kmod.dev, dev->kmod.vm, (uint8_t)queue->group_handle);
++   if (!queue->kbase.sync_block)
+       return panvk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+-                          "Failed to allocate kbase completion sync BO");
+-
+-   void *cpu = pan_kmod_bo_mmap(queue->kbase.sync_bo, PROT_READ | PROT_WRITE,
+-                                MAP_SHARED, NULL);
+-   if (cpu == MAP_FAILED) {
+-      kbase_cleanup_queues(queue);
+-      return panvk_errorf(dev, VK_ERROR_OUT_OF_HOST_MEMORY,
+-                          "Failed to CPU map kbase completion sync BO");
+-   }
+-
+-   memset(cpu, 0, 4096);
+-   __atomic_thread_fence(__ATOMIC_RELEASE);
+-
+-   queue->kbase.sync_cpu = (uint8_t *)cpu;
+-   queue->kbase.sync_gpu_va = kbase_kmod_bo_gpu_va(queue->kbase.sync_bo);
++                          "Failed to allocate kbase completion sync block");
+ 
+    for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
+       queue->kbase.next_seqno[i] = 0;
+@@ -476,6 +548,82 @@ kbase_init_queues(struct panvk_gpu_queue *queue)
+    return VK_SUCCESS;
+ }
+ 
++static int
++kbase_emit_cs_waits(struct panvk_device *dev, struct panvk_gpu_queue *queue,
++                    uint32_t subq, const struct kbase_gpu_fence *wait_fence,
++                    bool *out_emitted)
++{
++   *out_emitted = false;
++   if (!wait_fence)
++      return 0;
++
++   uint32_t dep_count = kbase_gpu_fence_dep_count(wait_fence);
++   if (dep_count == 0)
++      return 0;
++
++   const struct drm_panthor_csif_info *csif_info =
++      panthor_kmod_get_csif_props(dev->kmod.dev);
++   uint64_t instrs[64];
++   struct cs_buffer buf = {
++      .cpu = instrs,
++      .gpu = 0,
++      .capacity = ARRAY_SIZE(instrs),
++   };
++   struct cs_builder_conf conf = {
++      .nr_registers = csif_info->cs_reg_count + 4,
++      .nr_kernel_registers = 4,
++      .ls_sb_slot = SB_ID(LS),
++   };
++   struct cs_builder b;
++   cs_builder_init(&b, &conf, buf);
++
++   struct cs_index addr_reg = cs_reg64(&b, csif_info->cs_reg_count - 4);
++   struct cs_index val_reg = cs_reg64(&b, csif_info->cs_reg_count - 2);
++   bool emitted = false;
++
++   for (uint32_t i = 0; i < dep_count; i++) {
++      const struct kbase_gpu_dep *d = kbase_gpu_fence_get_dep(wait_fence, i);
++      if (!d || d->target_seqno == 0)
++         continue;
++
++      /* Same queue + same subqueue is strictly FIFO in the ringbuffer. */
++      if (d->block == queue->kbase.sync_block && d->subq == subq)
++         continue;
++
++      const volatile struct panvk_cs_sync64 *slot =
++         (const volatile struct panvk_cs_sync64 *)(
++            kbase_sync_block_cpu(d->block) +
++            (size_t)d->subq * KBASE_SYNC_SLOT_STRIDE);
++      if (__atomic_load_n(&slot->seqno, __ATOMIC_ACQUIRE) >= d->target_seqno)
++         continue;
++
++      uint64_t sync_va = kbase_sync_block_gpu_va(d->block) +
++                         (uint64_t)d->subq * KBASE_SYNC_SLOT_STRIDE;
++      cs_move64_to(&b, addr_reg, sync_va);
++      cs_move64_to(&b, val_reg, d->target_seqno - 1);
++      cs_sync64_wait(&b, false, MALI_CS_CONDITION_GREATER, val_reg, addr_reg);
++      emitted = true;
++   }
++
++   if (!emitted) {
++      cs_end(&b);
++      cs_builder_fini(&b);
++      return 0;
++   }
++
++   cs_end(&b);
++   assert(cs_is_valid(&b));
++   uint32_t instr_count = cs_root_chunk_size(&b) / sizeof(uint64_t);
++   cs_builder_fini(&b);
++
++   if (kbase_kmod_csf_queue_push(queue->kbase.queues[subq], instrs,
++                                 instr_count) != 0)
++      return -1;
++
++   *out_emitted = true;
++   return 0;
++}
++
+ static int
+ kbase_emit_cs_call(struct panvk_device *dev, struct panvk_gpu_queue *queue,
+                    uint32_t subq, uint64_t stream_addr, uint32_t stream_size,
+@@ -503,8 +651,8 @@ kbase_emit_cs_call(struct panvk_device *dev, struct panvk_gpu_queue *queue,
+    struct cs_index addr_reg = cs_reg64(&b, csif_info->cs_reg_count - 4);
+    struct cs_index val_reg = cs_reg64(&b, csif_info->cs_reg_count - 2);
+    struct cs_index val_lo = cs_reg32(&b, csif_info->cs_reg_count - 2);
+-   uint64_t sync_va =
+-      queue->kbase.sync_gpu_va + (uint64_t)subq * KBASE_SYNC_STRIDE;
++   uint64_t sync_va = kbase_sync_block_gpu_va(queue->kbase.sync_block) +
++                      (uint64_t)subq * KBASE_SYNC_SLOT_STRIDE;
+ 
+    cs_move32_to(&b, val_lo, latest_flush);
+    cs_flush_caches(&b, MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE,
+@@ -516,9 +664,19 @@ kbase_emit_cs_call(struct panvk_device *dev, struct panvk_gpu_queue *queue,
+    cs_wait_slots(&b, BITFIELD_BIT(0));
+    cs_call(&b, addr_reg, val_lo);
+ 
++   /* Wait for all work inside the command stream, then clean/invalidate GPU
++    * caches before signaling SYSTEM sync64 so CPU readbacks, SurfaceFlinger
++    * scanout, and cross-queue consumers never observe stale L2/LSC lines.
++    */
++   cs_wait_slots(&b, dev->csf.sb.all_mask);
++   cs_move32_to(&b, val_lo, 0);
++   cs_flush_caches(&b, MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE,
++                   MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE,
++                   MALI_CS_OTHER_FLUSH_MODE_NONE, val_lo, cs_defer(0, 0));
++   cs_wait_slots(&b, BITFIELD_BIT(0));
++
+    cs_move64_to(&b, addr_reg, sync_va);
+    cs_move64_to(&b, val_reg, 1);
+-   cs_wait_slots(&b, dev->csf.sb.all_mask);
+    cs_sync64_add(&b, true, MALI_CS_SYNC_SCOPE_SYSTEM, val_reg, addr_reg,
+                  cs_now());
+    cs_error_barrier(&b);
+@@ -535,84 +693,6 @@ kbase_emit_cs_call(struct panvk_device *dev, struct panvk_gpu_queue *queue,
+    *out_target_seqno = ++queue->kbase.next_seqno[subq];
+    return 0;
+ }
+-
+-static VkResult
+-kbase_wait_subqueues(struct panvk_device *dev, struct panvk_gpu_queue *queue,
+-                     uint32_t subq_mask,
+-                     const uint64_t target_seqno[PANVK_SUBQUEUE_COUNT])
+-{
+-   if (!subq_mask)
+-      return VK_SUCCESS;
+-
+-   const int64_t deadline = os_time_get_nano() + 10000000000ll;
+-   unsigned spins = 0;
+-
+-   for (;;) {
+-      bool all_done = true;
+-
+-      u_foreach_bit(i, subq_mask) {
+-         volatile struct panvk_cs_sync64 *slot = kbase_sync_slot(queue, i);
+-         uint64_t cur = __atomic_load_n(&slot->seqno, __ATOMIC_ACQUIRE);
+-         if (cur < target_seqno[i]) {
+-            all_done = false;
+-            break;
+-         }
+-      }
+-
+-      if (all_done) {
+-         u_foreach_bit(i, subq_mask) {
+-            volatile struct panvk_cs_sync64 *slot = kbase_sync_slot(queue, i);
+-            uint32_t err = __atomic_load_n(&slot->error, __ATOMIC_ACQUIRE);
+-            if (err != 0) {
+-               mesa_loge("kbase: subqueue %u completed with CS error=0x%x "
+-                         "(csg=%u)",
+-                         i, err, queue->group_handle);
+-               return vk_queue_set_lost(&queue->vk,
+-                                        "kbase CS subqueue %u error 0x%x", i,
+-                                        err);
+-            }
+-         }
+-         return VK_SUCCESS;
+-      }
+-
+-      if (kbase_kmod_csf_group_has_error(dev->kmod.dev,
+-                                         (uint8_t)queue->group_handle)) {
+-         return vk_queue_set_lost(&queue->vk, "kbase CSG %u fatal error",
+-                                  queue->group_handle);
+-      }
+-
+-      if (os_time_get_nano() >= deadline) {
+-         u_foreach_bit(i, subq_mask) {
+-            uint64_t ins = 0, ext = 0;
+-            uint32_t act = 0;
+-            volatile struct panvk_cs_sync64 *slot = kbase_sync_slot(queue, i);
+-            kbase_kmod_csf_queue_get_state(queue->kbase.queues[i], &ins, &ext,
+-                                           &act);
+-            mesa_loge("kbase: timeout csg=%u subq=%u seqno=%" PRIu64 "/%" PRIu64
+-                      " err=0x%x ins=%" PRIu64 " ext=%" PRIu64 " act=0x%x",
+-                      queue->group_handle, i,
+-                      __atomic_load_n(&slot->seqno, __ATOMIC_ACQUIRE),
+-                      target_seqno[i],
+-                      __atomic_load_n(&slot->error, __ATOMIC_ACQUIRE), ins, ext,
+-                      act);
+-         }
+-         return vk_queue_set_lost(&queue->vk, "kbase CSG %u GPU submit timeout",
+-                                  queue->group_handle);
+-      }
+-
+-      if (spins < 512) {
+-         spins++;
+-#if defined(__aarch64__)
+-         __asm__ volatile("yield" ::: "memory");
+-#endif
+-      } else if (spins < 1024) {
+-         spins++;
+-         sched_yield();
+-      } else {
+-         usleep(100);
+-      }
+-   }
+-}
+ #endif /* HAVE_PAN_KMOD_KBASE */
+ 
+ static VkResult
+@@ -1583,9 +1663,13 @@ kbase_queue_submit(struct panvk_queue_submit *submit,
+ {
+    struct panvk_device *dev = submit->dev;
+    struct panvk_gpu_queue *queue = submit->queue;
++   struct kbase_gpu_fence *wait_fence = NULL;
++   VkResult result = VK_SUCCESS;
+ 
+-   /* Wait on all input wait semaphores (binary, timeline, and sync_file)
+-    * before kicking GPU work. Phase 3B upgrades this to async GPU/KCPU waits.
++   /* Collect wait semaphore dependencies without stalling CPU for in-flight
++    * GPU fences (same-queue or cross-queue): those are ordered in hardware
++    * via CSF SYNC_WAIT64 instructions. External sync_files and future CPU
++    * timeline waits are waited cleanly in kernel/condvar before pushing CS.
+     */
+    for (uint32_t i = 0; i < vk_submit->wait_count; i++) {
+       const struct vk_sync_wait *wait = &vk_submit->waits[i];
+@@ -1594,28 +1678,77 @@ kbase_queue_submit(struct panvk_queue_submit *submit,
+       assert(syncobj);
+ 
+       uint32_t handle = syncobj->syncobj;
+-      int wret;
+-      if (syncobj->base.flags & VK_SYNC_IS_TIMELINE) {
+-         uint64_t point = wait->wait_value;
+-         wret = pan_kmod_sync_timeline_wait(
+-            dev->kmod.dev, &handle, &point, 1, INT64_MAX,
+-            DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
+-      } else {
+-         wret = pan_kmod_sync_wait(dev->kmod.dev, &handle, 1, INT64_MAX,
+-                                   DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
++      bool is_timeline = (syncobj->base.flags & VK_SYNC_IS_TIMELINE) != 0;
++      uint64_t point = is_timeline ? wait->wait_value : 0;
++
++      for (unsigned attempt = 0; attempt < 2; attempt++) {
++         struct kbase_gpu_fence *dep_fence = NULL;
++         int sync_fd = -1;
++         bool needs_cpu_wait = false;
++
++         if (kbase_sync_inspect_wait(dev->kmod.dev, handle, point, is_timeline,
++                                     &dep_fence, &sync_fd,
++                                     &needs_cpu_wait) != 0) {
++            result = vk_queue_set_lost(&queue->vk,
++                                       "kbase wait inspect %u failed: %m", i);
++            goto out;
++         }
++
++         if (dep_fence) {
++            if (!wait_fence)
++               wait_fence = kbase_gpu_fence_create();
++            if (!wait_fence || kbase_gpu_fence_merge(wait_fence, dep_fence) != 0) {
++               kbase_gpu_fence_unref(dep_fence);
++               result = panvk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++               goto out;
++            }
++            kbase_gpu_fence_unref(dep_fence);
++            break;
++         }
++
++         if (sync_fd >= 0) {
++            int sw = sync_wait(sync_fd, 10000);
++            close(sync_fd);
++            if (sw != 0) {
++               result = vk_queue_set_lost(
++                  &queue->vk, "kbase external sync_file wait %u failed: %m", i);
++               goto out;
++            }
++            break;
++         }
++
++         if (!needs_cpu_wait)
++            break;
++
++         /* Wait-before-signal: wait until payload becomes available (CPU signal
++          * or GPU fence attachment), then re-inspect once so GPU fences still
++          * run asynchronously via hardware SYNC_WAIT64.
++          */
++         int wret;
++         unsigned wflags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL |
++                           (attempt == 0 ? DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE : 0);
++         if (is_timeline) {
++            wret = pan_kmod_sync_timeline_wait(dev->kmod.dev, &handle, &point,
++                                               1, INT64_MAX, wflags, NULL);
++         } else {
++            wret = pan_kmod_sync_wait(dev->kmod.dev, &handle, 1, INT64_MAX,
++                                      wflags, NULL);
++         }
++         if (wret) {
++            result = vk_queue_set_lost(&queue->vk,
++                                       "kbase wait semaphore %u failed: %m", i);
++            goto out;
++         }
+       }
+-      if (wret)
+-         return vk_queue_set_lost(&queue->vk,
+-                                  "kbase wait semaphore %u failed: %m", i);
+    }
+ 
+-   /* Flush any deferred CPU cache ops after waits complete so GPU sees latest
+-    * command buffers, descriptors, and host writes.
++   /* Flush any deferred CPU cache ops before kicking GPU work so GPU sees
++    * latest command buffers, descriptors, and host writes.
+     */
+    pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
+ 
+    uint32_t submitted_mask = 0;
+-   uint64_t target_seqno[PANVK_SUBQUEUE_COUNT] = {0};
++   uint32_t waited_subq_mask = 0;
+ 
+    /* Push all subqueue CS calls first before kicking so VERTEX_TILER and
+     * FRAGMENT run concurrently and synchronize via in-CSG queue->syncobjs[].
+@@ -1626,40 +1759,81 @@ kbase_queue_submit(struct panvk_queue_submit *submit,
+          continue;
+ 
+       assert(qs->queue_index < PANVK_SUBQUEUE_COUNT);
++
++      bool waited = false;
++      if (wait_fence && !(waited_subq_mask & BITFIELD_BIT(qs->queue_index))) {
++         if (kbase_emit_cs_waits(dev, queue, qs->queue_index, wait_fence,
++                                 &waited) != 0) {
++            result = vk_queue_set_lost(&queue->vk,
++                                       "kbase wait push failed on subq %u: %m",
++                                       qs->queue_index);
++            goto out;
++         }
++         waited_subq_mask |= BITFIELD_BIT(qs->queue_index);
++      }
++
+       uint64_t seq = 0;
++      uint32_t flush_id = waited ? 0 : qs->latest_flush;
+       if (kbase_emit_cs_call(dev, queue, qs->queue_index, qs->stream_addr,
+-                             qs->stream_size, qs->latest_flush, &seq) != 0) {
+-         return vk_queue_set_lost(&queue->vk,
+-                                  "kbase ringbuf push failed on subq %u: %m",
+-                                  qs->queue_index);
++                             qs->stream_size, flush_id, &seq) != 0) {
++         result = vk_queue_set_lost(&queue->vk,
++                                    "kbase ringbuf push failed on subq %u: %m",
++                                    qs->queue_index);
++         goto out;
+       }
+       submitted_mask |= BITFIELD_BIT(qs->queue_index);
+-      target_seqno[qs->queue_index] = seq;
+    }
+ 
+    u_foreach_bit(i, submitted_mask) {
+       if (kbase_kmod_csf_queue_kick(queue->kbase.queues[i]) != 0) {
+-         return vk_queue_set_lost(&queue->vk,
+-                                  "kbase CS_QUEUE_KICK failed on subq %u: %m",
+-                                  i);
++         result = vk_queue_set_lost(&queue->vk,
++                                    "kbase CS_QUEUE_KICK failed on subq %u: %m",
++                                    i);
++         goto out;
+       }
+    }
+ 
+-   VkResult result =
+-      kbase_wait_subqueues(dev, queue, submitted_mask, target_seqno);
+-   if (result != VK_SUCCESS)
+-      return result;
+-
++   /* Return asynchronously without blocking the CPU: attach a refcounted GPU
++    * completion fence covering all signaled subqueues (and any inherited
++    * wait fences on 0-cmdbuf signal/WSI submits) to queue->syncobj_handle.
++    */
+    if (submit->signal_queue_mask) {
++      struct kbase_gpu_fence *out_fence = kbase_gpu_fence_create();
++      if (!out_fence) {
++         result = panvk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++         goto out;
++      }
++
++      if (wait_fence && submitted_mask == 0) {
++         if (kbase_gpu_fence_merge(out_fence, wait_fence) != 0) {
++            kbase_gpu_fence_unref(out_fence);
++            result = panvk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++            goto out;
++         }
++      }
++
++      u_foreach_bit(i, submit->signal_queue_mask) {
++         if (queue->kbase.next_seqno[i] > 0) {
++            (void)kbase_gpu_fence_add_dep(out_fence, queue->kbase.sync_block, i,
++                                          queue->kbase.next_seqno[i]);
++         }
++      }
++
+       uint64_t point = util_bitcount(submit->signal_queue_mask);
+-      if (pan_kmod_sync_timeline_signal(dev->kmod.dev, &queue->syncobj_handle,
+-                                        &point, 1) != 0) {
+-         return vk_queue_set_lost(&queue->vk,
+-                                  "kbase syncobj signal failed: %m");
++      int sret = kbase_sync_attach_gpu_fence(dev->kmod.dev,
++                                             queue->syncobj_handle, point,
++                                             out_fence);
++      kbase_gpu_fence_unref(out_fence);
++      if (sret != 0) {
++         result = vk_queue_set_lost(&queue->vk,
++                                    "kbase syncobj attach failed: %m");
++         goto out;
+       }
+    }
+ 
+-   return VK_SUCCESS;
++out:
++   kbase_gpu_fence_unref(wait_fence);
++   return result;
+ }
+ #endif /* HAVE_PAN_KMOD_KBASE */
+ 

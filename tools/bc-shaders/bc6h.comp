@@ -1,0 +1,458 @@
+/*
+ * Copyright © 2026 PANVK-G720 Contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * GPU compute decoder for BC6H (VK_FORMAT_BC6H_UFLOAT_BLOCK &
+ * VK_FORMAT_BC6H_SFLOAT_BLOCK -> rgba16ui / R16G16B16A16_SFLOAT).
+ * Implements all 14 valid BC6H modes and all 32 2-subset partitions
+ * per Khronos Data Format Specification §17.
+ */
+#version 450
+#if !SRC_IMAGE
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#else
+#extension GL_EXT_samplerless_texture_functions : require
+#endif
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 1) in;
+
+#if DST_3D
+layout(set = 0, binding = 0, rgba16ui) uniform writeonly uimage3D dst_img;
+#else
+layout(set = 0, binding = 0, rgba16ui) uniform writeonly uimage2DArray dst_img;
+#endif
+
+#if SRC_IMAGE
+#if SRC_3D
+layout(set = 0, binding = 1) uniform utexture3D src_img;
+#else
+layout(set = 0, binding = 1) uniform utexture2DArray src_img;
+#endif
+#else
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer SrcU32 {
+   uint data[];
+};
+#endif
+
+layout(push_constant) uniform PushConstants {
+   uint src_lo;
+   uint src_hi;
+   uint row_stride_B;
+   uint slice_stride_B;
+   uint dst_off_x;
+   uint dst_off_y;
+   uint dst_off_z;
+   uint dst_ext_x;
+   uint dst_ext_y;
+   uint dst_ext_z;
+   uint src_off_x;
+   uint src_off_y;
+   uint src_off_z;
+   uint mode; /* bit 0: 0=UFLOAT, 1=SFLOAT */
+} pc;
+
+const uint kPart2[32] = uint[32](
+   0x50505050u, 0x40404040u, 0x54545454u, 0x54505040u,
+   0x50404000u, 0x55545450u, 0x55545040u, 0x54504000u,
+   0x50400000u, 0x55555450u, 0x55544000u, 0x54400000u,
+   0x55555440u, 0x55550000u, 0x55555500u, 0x55000000u,
+   0x55150100u, 0x00004054u, 0x15010000u, 0x00405054u,
+   0x00004050u, 0x15050100u, 0x05010000u, 0x40505054u,
+   0x00404050u, 0x05010100u, 0x14141414u, 0x05141450u,
+   0x01155440u, 0x00555500u, 0x15014054u, 0x05414150u
+);
+
+const uint kAnchor2[32] = uint[32](
+   15u,15u,15u,15u,15u,15u,15u,15u,15u,15u,15u,15u,15u,15u,15u,15u,
+   15u, 2u, 8u, 2u, 2u, 8u, 8u,15u, 2u, 8u, 2u, 2u, 8u, 8u, 2u, 2u
+);
+
+const int kW3[8] = int[8](0, 9, 18, 27, 37, 46, 55, 64);
+const int kW4[16] = int[16](
+   0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64
+);
+
+#if !SRC_IMAGE
+uvec2 add64(uvec2 base, uint off)
+{
+   uint lo = base.x + off;
+   uint carry = (lo < base.x) ? 1u : 0u;
+   return uvec2(lo, base.y + carry);
+}
+#endif
+
+uint get_bits(uvec4 blk, uint off, uint nbits)
+{
+   uint w = off >> 5u;
+   uint b = off & 31u;
+   uint lo = blk[w] >> b;
+   uint mask = (1u << nbits) - 1u;
+   if (b + nbits <= 32u)
+      return lo & mask;
+   uint hi = blk[w + 1u] << (32u - b);
+   return (lo | hi) & mask;
+}
+
+uint rev_bits(uint v, uint nbits)
+{
+   uint r = 0u;
+   for (uint i = 0u; i < nbits; i++) {
+      if ((v & (1u << i)) != 0u)
+         r |= (1u << (nbits - 1u - i));
+   }
+   return r;
+}
+
+int sext(int v, int nbits)
+{
+   int shift = 32 - nbits;
+   return (v << shift) >> shift;
+}
+
+int unquantize_u(int val, int prec)
+{
+   if (prec >= 15) return val;
+   if (val == 0) return 0;
+   if (val == ((1 << prec) - 1)) return 0xFFFF;
+   return ((val << 15) + 0x4000) >> (prec - 1);
+}
+
+int unquantize_s(int val, int prec)
+{
+   if (prec >= 16) return val;
+   if (val == 0) return 0;
+   bool neg = val < 0;
+   int av = neg ? -val : val;
+   int u;
+   if (av >= ((1 << (prec - 1)) - 1))
+      u = 0x7FFF;
+   else
+      u = ((av << 15) + 0x4000) >> (prec - 1);
+   return neg ? -u : u;
+}
+
+uint finish_unquantize(int val, bool is_signed)
+{
+   if (!is_signed) {
+      return min((uint(max(val, 0)) * 31u) >> 6u, 0x7BFFu);
+   } else {
+      bool neg = val < 0;
+      uint mag = uint(neg ? -val : val);
+      uint h = min((mag * 31u) >> 5u, 0x7BFFu);
+      return neg ? (h | 0x8000u) : h;
+   }
+}
+
+void main()
+{
+   uvec3 bid = gl_GlobalInvocationID;
+   uint bx = bid.x;
+   uint by = bid.y;
+   uint bz = bid.z;
+
+   uint blocks_x = (pc.dst_ext_x + 3u) >> 2u;
+   uint blocks_y = (pc.dst_ext_y + 3u) >> 2u;
+   if (bx >= blocks_x || by >= blocks_y || bz >= pc.dst_ext_z)
+      return;
+
+   uvec4 blk;
+#if SRC_IMAGE
+   blk = texelFetch(src_img,
+                    ivec3(int(pc.src_off_x + bx), int(pc.src_off_y + by),
+                          int(pc.src_off_z + bz)),
+                    0);
+#else
+   uint byte_off = bz * pc.slice_stride_B + by * pc.row_stride_B + bx * 16u;
+   SrcU32 src = SrcU32(add64(uvec2(pc.src_lo, pc.src_hi), byte_off));
+   blk = uvec4(src.data[0], src.data[1], src.data[2], src.data[3]);
+#endif
+
+   bool is_signed = (pc.mode & 1u) != 0u;
+   uint base_x = bx << 2u;
+   uint base_y = by << 2u;
+   int dst_z = int(pc.dst_off_z + bz);
+
+   uint b0 = blk.x & 0x1Fu;
+   uint m = ((b0 & 2u) != 0u) ? ((((b0 >> 1u) & 0xEu) | (b0 & 1u)) + 2u)
+                              : (b0 & 3u);
+
+   /* Reserved modes: 11 (10011), 13 (10111), 15 (11011), 17 (11111). */
+   if (m == 11u || m == 13u || m == 15u || m == 17u) {
+      for (uint dy = 0u; dy < 4u; dy++) {
+         uint py = base_y + dy;
+         if (py >= pc.dst_ext_y) break;
+         for (uint dx = 0u; dx < 4u; dx++) {
+            uint px = base_x + dx;
+            if (px >= pc.dst_ext_x) break;
+            imageStore(dst_img,
+                       ivec3(int(pc.dst_off_x + px), int(pc.dst_off_y + py), dst_z),
+                       uvec4(0u, 0u, 0u, 0x3C00u));
+         }
+      }
+      return;
+   }
+
+   /* Exact Khronos DFS §17 / Mesa bptc_float_modes bitfield decoding. */
+   ivec3 ep[4] = ivec3[4](ivec3(0), ivec3(0), ivec3(0), ivec3(0));
+   bool transformed = true;
+   bool has_part = true;
+   int ep_bits = 10;
+   ivec3 dbits = ivec3(5, 5, 5);
+   uint idx_bits = 3u;
+   uint idx_base = 82u;
+   uint part_num = 0u;
+
+   if (m == 0u) {
+      /* Mode 00: 2 subsets, 10-bit endpoints, 5/5/5 deltas */
+      ep[0] = ivec3(int(get_bits(blk, 5u, 10u)), int(get_bits(blk, 15u, 10u)),
+                    int(get_bits(blk, 25u, 10u)));
+      ep[1] = ivec3(int(get_bits(blk, 35u, 5u)), int(get_bits(blk, 45u, 5u)),
+                    int(get_bits(blk, 55u, 5u)));
+      ep[2] = ivec3(int(get_bits(blk, 65u, 5u)),
+                    int(get_bits(blk, 41u, 4u) | (get_bits(blk, 2u, 1u) << 4u)),
+                    int(get_bits(blk, 61u, 4u) | (get_bits(blk, 3u, 1u) << 4u)));
+      ep[3] = ivec3(int(get_bits(blk, 71u, 5u)),
+                    int(get_bits(blk, 51u, 4u) | (get_bits(blk, 40u, 1u) << 4u)),
+                    int(get_bits(blk, 50u, 1u) | (get_bits(blk, 60u, 1u) << 1u) |
+                        (get_bits(blk, 70u, 1u) << 2u) | (get_bits(blk, 76u, 1u) << 3u) |
+                        (get_bits(blk, 4u, 1u) << 4u)));
+      part_num = get_bits(blk, 77u, 5u);
+   } else if (m == 1u) {
+      /* Mode 01: 2 subsets, 7-bit endpoints, 6/6/6 deltas */
+      ep_bits = 7; dbits = ivec3(6, 6, 6);
+      ep[0] = ivec3(int(get_bits(blk, 5u, 7u)), int(get_bits(blk, 15u, 7u)),
+                    int(get_bits(blk, 25u, 7u)));
+      ep[1] = ivec3(int(get_bits(blk, 35u, 6u)), int(get_bits(blk, 45u, 6u)),
+                    int(get_bits(blk, 55u, 6u)));
+      ep[2] = ivec3(int(get_bits(blk, 65u, 6u)),
+                    int(get_bits(blk, 41u, 4u) | (get_bits(blk, 24u, 1u) << 4u) |
+                        (get_bits(blk, 2u, 1u) << 5u)),
+                    int(get_bits(blk, 61u, 4u) | (get_bits(blk, 14u, 1u) << 4u) |
+                        (get_bits(blk, 22u, 1u) << 5u)));
+      ep[3] = ivec3(int(get_bits(blk, 71u, 6u)),
+                    int(get_bits(blk, 51u, 4u) | (get_bits(blk, 3u, 1u) << 4u) |
+                        (get_bits(blk, 4u, 1u) << 5u)),
+                    int(get_bits(blk, 12u, 1u) | (get_bits(blk, 13u, 1u) << 1u) |
+                        (get_bits(blk, 23u, 1u) << 2u) | (get_bits(blk, 32u, 1u) << 3u) |
+                        (get_bits(blk, 34u, 1u) << 4u) | (get_bits(blk, 33u, 1u) << 5u)));
+      part_num = get_bits(blk, 77u, 5u);
+   } else if (m == 2u) {
+      /* Mode 00010: 2 subsets, 11-bit endpoints, 5/4/4 deltas */
+      ep_bits = 11; dbits = ivec3(5, 4, 4);
+      ep[0] = ivec3(int(get_bits(blk, 5u, 10u) | (get_bits(blk, 40u, 1u) << 10u)),
+                    int(get_bits(blk, 15u, 10u) | (get_bits(blk, 49u, 1u) << 10u)),
+                    int(get_bits(blk, 25u, 10u) | (get_bits(blk, 59u, 1u) << 10u)));
+      ep[1] = ivec3(int(get_bits(blk, 35u, 5u)), int(get_bits(blk, 45u, 4u)),
+                    int(get_bits(blk, 55u, 4u)));
+      ep[2] = ivec3(int(get_bits(blk, 65u, 5u)), int(get_bits(blk, 41u, 4u)),
+                    int(get_bits(blk, 61u, 4u)));
+      ep[3] = ivec3(int(get_bits(blk, 71u, 5u)), int(get_bits(blk, 51u, 4u)),
+                    int(get_bits(blk, 50u, 1u) | (get_bits(blk, 60u, 1u) << 1u) |
+                        (get_bits(blk, 70u, 1u) << 2u) | (get_bits(blk, 76u, 1u) << 3u)));
+      part_num = get_bits(blk, 77u, 5u);
+   } else if (m == 3u) {
+      /* Mode 00011: 1 subset, 10-bit untransformed endpoints */
+      transformed = false; has_part = false; ep_bits = 10; idx_bits = 4u; idx_base = 65u;
+      ep[0] = ivec3(int(get_bits(blk, 5u, 10u)), int(get_bits(blk, 15u, 10u)),
+                    int(get_bits(blk, 25u, 10u)));
+      ep[1] = ivec3(int(get_bits(blk, 35u, 10u)), int(get_bits(blk, 45u, 10u)),
+                    int(get_bits(blk, 55u, 10u)));
+   } else if (m == 4u) {
+      /* Mode 00110: 2 subsets, 11-bit endpoints, 4/5/4 deltas */
+      ep_bits = 11; dbits = ivec3(4, 5, 4);
+      ep[0] = ivec3(int(get_bits(blk, 5u, 10u) | (get_bits(blk, 39u, 1u) << 10u)),
+                    int(get_bits(blk, 15u, 10u) | (get_bits(blk, 50u, 1u) << 10u)),
+                    int(get_bits(blk, 25u, 10u) | (get_bits(blk, 59u, 1u) << 10u)));
+      ep[1] = ivec3(int(get_bits(blk, 35u, 4u)), int(get_bits(blk, 45u, 5u)),
+                    int(get_bits(blk, 55u, 4u)));
+      ep[2] = ivec3(int(get_bits(blk, 65u, 4u)),
+                    int(get_bits(blk, 41u, 4u) | (get_bits(blk, 75u, 1u) << 4u)),
+                    int(get_bits(blk, 61u, 4u)));
+      ep[3] = ivec3(int(get_bits(blk, 71u, 4u)),
+                    int(get_bits(blk, 51u, 4u) | (get_bits(blk, 40u, 1u) << 4u)),
+                    int(get_bits(blk, 69u, 1u) | (get_bits(blk, 60u, 1u) << 1u) |
+                        (get_bits(blk, 70u, 1u) << 2u) | (get_bits(blk, 76u, 1u) << 3u)));
+      part_num = get_bits(blk, 77u, 5u);
+   } else if (m == 5u) {
+      /* Mode 00111: 1 subset, 11-bit endpoints, 9/9/9 deltas */
+      has_part = false; ep_bits = 11; dbits = ivec3(9, 9, 9); idx_bits = 4u; idx_base = 65u;
+      ep[0] = ivec3(int(get_bits(blk, 5u, 10u) | (get_bits(blk, 44u, 1u) << 10u)),
+                    int(get_bits(blk, 15u, 10u) | (get_bits(blk, 54u, 1u) << 10u)),
+                    int(get_bits(blk, 25u, 10u) | (get_bits(blk, 64u, 1u) << 10u)));
+      ep[1] = ivec3(int(get_bits(blk, 35u, 9u)), int(get_bits(blk, 45u, 9u)),
+                    int(get_bits(blk, 55u, 9u)));
+   } else if (m == 6u) {
+      /* Mode 01010: 2 subsets, 11-bit endpoints, 4/4/5 deltas */
+      ep_bits = 11; dbits = ivec3(4, 4, 5);
+      ep[0] = ivec3(int(get_bits(blk, 5u, 10u) | (get_bits(blk, 39u, 1u) << 10u)),
+                    int(get_bits(blk, 15u, 10u) | (get_bits(blk, 49u, 1u) << 10u)),
+                    int(get_bits(blk, 25u, 10u) | (get_bits(blk, 60u, 1u) << 10u)));
+      ep[1] = ivec3(int(get_bits(blk, 35u, 4u)), int(get_bits(blk, 45u, 4u)),
+                    int(get_bits(blk, 55u, 5u)));
+      ep[2] = ivec3(int(get_bits(blk, 65u, 4u)), int(get_bits(blk, 41u, 4u)),
+                    int(get_bits(blk, 61u, 4u) | (get_bits(blk, 40u, 1u) << 4u)));
+      ep[3] = ivec3(int(get_bits(blk, 71u, 4u)), int(get_bits(blk, 51u, 4u)),
+                    int(get_bits(blk, 50u, 1u) | (get_bits(blk, 69u, 1u) << 1u) |
+                        (get_bits(blk, 70u, 1u) << 2u) | (get_bits(blk, 76u, 1u) << 3u) |
+                        (get_bits(blk, 75u, 1u) << 4u)));
+      part_num = get_bits(blk, 77u, 5u);
+   } else if (m == 7u) {
+      /* Mode 01011: 1 subset, 12-bit endpoints, 8/8/8 deltas (reversed hi bits) */
+      has_part = false; ep_bits = 12; dbits = ivec3(8, 8, 8); idx_bits = 4u; idx_base = 65u;
+      ep[0] = ivec3(int(get_bits(blk, 5u, 10u) | (rev_bits(get_bits(blk, 43u, 2u), 2u) << 10u)),
+                    int(get_bits(blk, 15u, 10u) | (rev_bits(get_bits(blk, 53u, 2u), 2u) << 10u)),
+                    int(get_bits(blk, 25u, 10u) | (rev_bits(get_bits(blk, 63u, 2u), 2u) << 10u)));
+      ep[1] = ivec3(int(get_bits(blk, 35u, 8u)), int(get_bits(blk, 45u, 8u)),
+                    int(get_bits(blk, 55u, 8u)));
+   } else if (m == 8u) {
+      /* Mode 01110: 2 subsets, 9-bit endpoints, 5/5/5 deltas */
+      ep_bits = 9; dbits = ivec3(5, 5, 5);
+      ep[0] = ivec3(int(get_bits(blk, 5u, 9u)), int(get_bits(blk, 15u, 9u)),
+                    int(get_bits(blk, 25u, 9u)));
+      ep[1] = ivec3(int(get_bits(blk, 35u, 5u)), int(get_bits(blk, 45u, 5u)),
+                    int(get_bits(blk, 55u, 5u)));
+      ep[2] = ivec3(int(get_bits(blk, 65u, 5u)),
+                    int(get_bits(blk, 41u, 4u) | (get_bits(blk, 24u, 1u) << 4u)),
+                    int(get_bits(blk, 61u, 4u) | (get_bits(blk, 14u, 1u) << 4u)));
+      ep[3] = ivec3(int(get_bits(blk, 71u, 5u)),
+                    int(get_bits(blk, 51u, 4u) | (get_bits(blk, 40u, 1u) << 4u)),
+                    int(get_bits(blk, 50u, 1u) | (get_bits(blk, 60u, 1u) << 1u) |
+                        (get_bits(blk, 70u, 1u) << 2u) | (get_bits(blk, 76u, 1u) << 3u) |
+                        (get_bits(blk, 34u, 1u) << 4u)));
+      part_num = get_bits(blk, 77u, 5u);
+   } else if (m == 9u) {
+      /* Mode 01111: 1 subset, 16-bit endpoints, 4/4/4 deltas (reversed 6 hi bits) */
+      has_part = false; ep_bits = 16; dbits = ivec3(4, 4, 4); idx_bits = 4u; idx_base = 65u;
+      ep[0] = ivec3(int(get_bits(blk, 5u, 10u) | (rev_bits(get_bits(blk, 39u, 6u), 6u) << 10u)),
+                    int(get_bits(blk, 15u, 10u) | (rev_bits(get_bits(blk, 49u, 6u), 6u) << 10u)),
+                    int(get_bits(blk, 25u, 10u) | (rev_bits(get_bits(blk, 59u, 6u), 6u) << 10u)));
+      ep[1] = ivec3(int(get_bits(blk, 35u, 4u)), int(get_bits(blk, 45u, 4u)),
+                    int(get_bits(blk, 55u, 4u)));
+   } else if (m == 10u) {
+      /* Mode 10010: 2 subsets, 8-bit endpoints, 6/5/5 deltas */
+      ep_bits = 8; dbits = ivec3(6, 5, 5);
+      ep[0] = ivec3(int(get_bits(blk, 5u, 8u)), int(get_bits(blk, 15u, 8u)),
+                    int(get_bits(blk, 25u, 8u)));
+      ep[1] = ivec3(int(get_bits(blk, 35u, 6u)), int(get_bits(blk, 45u, 5u)),
+                    int(get_bits(blk, 55u, 5u)));
+      ep[2] = ivec3(int(get_bits(blk, 65u, 6u)),
+                    int(get_bits(blk, 41u, 4u) | (get_bits(blk, 24u, 1u) << 4u)),
+                    int(get_bits(blk, 61u, 4u) | (get_bits(blk, 14u, 1u) << 4u)));
+      ep[3] = ivec3(int(get_bits(blk, 71u, 6u)),
+                    int(get_bits(blk, 51u, 4u) | (get_bits(blk, 13u, 1u) << 4u)),
+                    int(get_bits(blk, 50u, 1u) | (get_bits(blk, 60u, 1u) << 1u) |
+                        (get_bits(blk, 23u, 1u) << 2u) | (get_bits(blk, 33u, 1u) << 3u) |
+                        (get_bits(blk, 34u, 1u) << 4u)));
+      part_num = get_bits(blk, 77u, 5u);
+   } else if (m == 12u) {
+      /* Mode 10110: 2 subsets, 8-bit endpoints, 5/6/5 deltas */
+      ep_bits = 8; dbits = ivec3(5, 6, 5);
+      ep[0] = ivec3(int(get_bits(blk, 5u, 8u)), int(get_bits(blk, 15u, 8u)),
+                    int(get_bits(blk, 25u, 8u)));
+      ep[1] = ivec3(int(get_bits(blk, 35u, 5u)), int(get_bits(blk, 45u, 6u)),
+                    int(get_bits(blk, 55u, 5u)));
+      ep[2] = ivec3(int(get_bits(blk, 65u, 5u)),
+                    int(get_bits(blk, 41u, 4u) | (get_bits(blk, 24u, 1u) << 4u) |
+                        (get_bits(blk, 23u, 1u) << 5u)),
+                    int(get_bits(blk, 61u, 4u) | (get_bits(blk, 14u, 1u) << 4u)));
+      ep[3] = ivec3(int(get_bits(blk, 71u, 5u)),
+                    int(get_bits(blk, 51u, 4u) | (get_bits(blk, 40u, 1u) << 4u) |
+                        (get_bits(blk, 33u, 1u) << 5u)),
+                    int(get_bits(blk, 13u, 1u) | (get_bits(blk, 60u, 1u) << 1u) |
+                        (get_bits(blk, 70u, 1u) << 2u) | (get_bits(blk, 76u, 1u) << 3u) |
+                        (get_bits(blk, 34u, 1u) << 4u)));
+      part_num = get_bits(blk, 77u, 5u);
+   } else if (m == 14u) {
+      /* Mode 11010: 2 subsets, 8-bit endpoints, 5/5/6 deltas */
+      ep_bits = 8; dbits = ivec3(5, 5, 6);
+      ep[0] = ivec3(int(get_bits(blk, 5u, 8u)), int(get_bits(blk, 15u, 8u)),
+                    int(get_bits(blk, 25u, 8u)));
+      ep[1] = ivec3(int(get_bits(blk, 35u, 5u)), int(get_bits(blk, 45u, 5u)),
+                    int(get_bits(blk, 55u, 6u)));
+      ep[2] = ivec3(int(get_bits(blk, 65u, 5u)),
+                    int(get_bits(blk, 41u, 4u) | (get_bits(blk, 24u, 1u) << 4u)),
+                    int(get_bits(blk, 61u, 4u) | (get_bits(blk, 14u, 1u) << 4u) |
+                        (get_bits(blk, 23u, 1u) << 5u)));
+      ep[3] = ivec3(int(get_bits(blk, 71u, 5u)),
+                    int(get_bits(blk, 51u, 4u) | (get_bits(blk, 40u, 1u) << 4u)),
+                    int(get_bits(blk, 50u, 1u) | (get_bits(blk, 13u, 1u) << 1u) |
+                        (get_bits(blk, 70u, 1u) << 2u) | (get_bits(blk, 76u, 1u) << 3u) |
+                        (get_bits(blk, 34u, 1u) << 4u) | (get_bits(blk, 33u, 1u) << 5u)));
+      part_num = get_bits(blk, 77u, 5u);
+   } else {
+      /* Mode 11110 (m == 16): 2 subsets, 6-bit untransformed endpoints */
+      transformed = false; ep_bits = 6;
+      ep[0] = ivec3(int(get_bits(blk, 5u, 6u)), int(get_bits(blk, 15u, 6u)),
+                    int(get_bits(blk, 25u, 6u)));
+      ep[1] = ivec3(int(get_bits(blk, 35u, 6u)), int(get_bits(blk, 45u, 6u)),
+                    int(get_bits(blk, 55u, 6u)));
+      ep[2] = ivec3(int(get_bits(blk, 65u, 6u)),
+                    int(get_bits(blk, 41u, 4u) | (get_bits(blk, 24u, 1u) << 4u) |
+                        (get_bits(blk, 21u, 1u) << 5u)),
+                    int(get_bits(blk, 61u, 4u) | (get_bits(blk, 14u, 1u) << 4u) |
+                        (get_bits(blk, 22u, 1u) << 5u)));
+      ep[3] = ivec3(int(get_bits(blk, 71u, 6u)),
+                    int(get_bits(blk, 51u, 4u) | (get_bits(blk, 11u, 1u) << 4u) |
+                        (get_bits(blk, 31u, 1u) << 5u)),
+                    int(get_bits(blk, 12u, 1u) | (get_bits(blk, 13u, 1u) << 1u) |
+                        (get_bits(blk, 23u, 1u) << 2u) | (get_bits(blk, 32u, 1u) << 3u) |
+                        (get_bits(blk, 34u, 1u) << 4u) | (get_bits(blk, 33u, 1u) << 5u)));
+      part_num = get_bits(blk, 77u, 5u);
+   }
+
+   int n_ep = has_part ? 4 : 2;
+   int ep_mask = (1 << ep_bits) - 1;
+   if (transformed) {
+      for (int i = 1; i < n_ep; i++) {
+         ep[i].r = (ep[0].r + sext(ep[i].r, dbits.r)) & ep_mask;
+         ep[i].g = (ep[0].g + sext(ep[i].g, dbits.g)) & ep_mask;
+         ep[i].b = (ep[0].b + sext(ep[i].b, dbits.b)) & ep_mask;
+      }
+   }
+
+   for (int i = 0; i < n_ep; i++) {
+      if (is_signed) {
+         ep[i].r = unquantize_s(sext(ep[i].r, ep_bits), ep_bits);
+         ep[i].g = unquantize_s(sext(ep[i].g, ep_bits), ep_bits);
+         ep[i].b = unquantize_s(sext(ep[i].b, ep_bits), ep_bits);
+      } else {
+         ep[i].r = unquantize_u(ep[i].r, ep_bits);
+         ep[i].g = unquantize_u(ep[i].g, ep_bits);
+         ep[i].b = unquantize_u(ep[i].b, ep_bits);
+      }
+   }
+
+   uint subsets = has_part ? kPart2[part_num] : 0u;
+   uint a1 = has_part ? kAnchor2[part_num] : 99u;
+
+   for (uint dy = 0u; dy < 4u; dy++) {
+      uint py = base_y + dy;
+      if (py >= pc.dst_ext_y) break;
+      for (uint dx = 0u; dx < 4u; dx++) {
+         uint px = base_x + dx;
+         if (px >= pc.dst_ext_x) break;
+
+         uint t = (dy << 2u) | dx;
+         uint anchors_before = (t > 0u ? 1u : 0u) + (t > a1 ? 1u : 0u);
+         bool is_anch = (t == 0u || t == a1);
+         uint nb = idx_bits - (is_anch ? 1u : 0u);
+         uint idx = get_bits(blk, idx_base + idx_bits * t - anchors_before, nb);
+         int w = (idx_bits == 3u) ? kW3[idx] : kW4[idx];
+
+         uint s = (subsets >> (t * 2u)) & 3u;
+         ivec3 e0 = ep[s * 2u];
+         ivec3 e1 = ep[s * 2u + 1u];
+
+         ivec3 iv = ((64 - w) * e0 + w * e1 + 32) >> 6;
+         uvec4 halfs = uvec4(finish_unquantize(iv.r, is_signed),
+                             finish_unquantize(iv.g, is_signed),
+                             finish_unquantize(iv.b, is_signed),
+                             0x3C00u /* 1.0h */);
+
+         imageStore(dst_img,
+                    ivec3(int(pc.dst_off_x + px), int(pc.dst_off_y + py), dst_z),
+                    halfs);
+      }
+   }
+}

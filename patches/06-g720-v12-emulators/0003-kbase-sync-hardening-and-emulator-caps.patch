@@ -1,0 +1,131 @@
+diff --git a/src/panfrost/lib/kmod/kbase_sync_provider.c b/src/panfrost/lib/kmod/kbase_sync_provider.c
+index 0c1d77f..9727588 100644
+--- a/src/panfrost/lib/kmod/kbase_sync_provider.c
++++ b/src/panfrost/lib/kmod/kbase_sync_provider.c
+@@ -662,6 +662,28 @@ syncobj_find_tl_fence_locked(const struct kbase_syncobj *obj, uint64_t point)
+    return best;
+ }
+ 
++static struct kbase_gpu_fence *
++syncobj_merge_all_tl_fences_locked(const struct kbase_syncobj *obj)
++{
++   if (obj->tl_count == 0)
++      return NULL;
++   if (obj->tl_count == 1)
++      return kbase_gpu_fence_ref(obj->tl_entries[0].fence);
++
++   struct kbase_gpu_fence *merged = kbase_gpu_fence_create();
++   if (!merged)
++      return kbase_gpu_fence_ref(obj->tl_entries[obj->tl_count - 1].fence);
++
++   for (uint32_t i = 0; i < obj->tl_count; i++) {
++      struct kbase_gpu_fence *f = obj->tl_entries[i].fence;
++      for (uint32_t d = 0; d < f->dep_count; d++) {
++         kbase_gpu_fence_add_dep(merged, f->deps[d].block, f->deps[d].subq,
++                                 f->deps[d].target_seqno);
++      }
++   }
++   return merged;
++}
++
+ static bool
+ syncobj_is_ready_locked(struct kbase_syncobj *obj, uint64_t point,
+                         bool wait_available)
+@@ -835,12 +857,13 @@ kbase_sync_export_sync_file(struct util_sync_provider *p, uint32_t handle,
+       return 0;
+    }
+ 
+-   struct kbase_gpu_fence *fence = obj->gpu_fence;
+-   if (!fence && obj->tl_count > 0)
+-      fence = syncobj_find_tl_fence_locked(obj, 0);
++   struct kbase_gpu_fence *fence = NULL;
++   if (obj->gpu_fence)
++      fence = kbase_gpu_fence_ref(obj->gpu_fence);
++   else if (obj->tl_count > 0)
++      fence = syncobj_merge_all_tl_fences_locked(obj);
+ 
+    if (fence) {
+-      kbase_gpu_fence_ref(fence);
+       pthread_mutex_unlock(&t->lock);
+ 
+       int ret = kbase_gpu_fence_export_sync_file(fence, out_sync_file_fd);
+@@ -1136,10 +1159,12 @@ kbase_sync_transfer(struct util_sync_provider *p, uint32_t dst_handle,
+ 
+    struct kbase_gpu_fence *src_fence = NULL;
+    if (src_point == 0) {
+-      src_fence = src->gpu_fence ? src->gpu_fence
+-                                 : syncobj_find_tl_fence_locked(src, 0);
++      if (src->gpu_fence)
++         src_fence = kbase_gpu_fence_ref(src->gpu_fence);
++      else if (src->tl_count > 0)
++         src_fence = syncobj_merge_all_tl_fences_locked(src);
+    } else if (src->value < src_point) {
+-      src_fence = syncobj_find_tl_fence_locked(src, src_point);
++      src_fence = kbase_gpu_fence_ref(syncobj_find_tl_fence_locked(src, src_point));
+    }
+ 
+    if (dst_point > 0) {
+@@ -1148,6 +1173,7 @@ kbase_sync_transfer(struct util_sync_provider *p, uint32_t dst_handle,
+             int merged = sync_merge("kbase_sync", dst->sync_file_fd, dup_fd);
+             close(dup_fd);
+             if (merged < 0) {
++               kbase_gpu_fence_unref(src_fence);
+                pthread_mutex_unlock(&t->lock);
+                return -1;
+             }
+@@ -1159,6 +1185,7 @@ kbase_sync_transfer(struct util_sync_provider *p, uint32_t dst_handle,
+       }
+       if (src_fence) {
+          if (syncobj_add_tl_locked(dst, dst_point, src_fence) != 0) {
++            kbase_gpu_fence_unref(src_fence);
+             pthread_mutex_unlock(&t->lock);
+             return -1;
+          }
+@@ -1167,12 +1194,13 @@ kbase_sync_transfer(struct util_sync_provider *p, uint32_t dst_handle,
+          dst->value = dst_point;
+          syncobj_poll_locked(dst);
+       }
++      kbase_gpu_fence_unref(src_fence);
+    } else {
+       if (dst->sync_file_fd >= 0)
+          close(dst->sync_file_fd);
+       kbase_gpu_fence_unref(dst->gpu_fence);
+       dst->sync_file_fd = dup_fd;
+-      dst->gpu_fence = kbase_gpu_fence_ref(src_fence);
++      dst->gpu_fence = src_fence; /* transfer ownership */
+       dst->value =
+          (!src_fence && dup_fd < 0 && syncobj_is_ready_locked(src, src_point, false))
+             ? 1
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index 581b02c..d50fe0c 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -387,6 +387,12 @@ get_device_sync_types(struct panvk_physical_device *device,
+                        "failed to query syncobj features");
+    }
+ 
++   if (pan_kmod_dev_is_kbase(device->kmod.dev)) {
++      /* kbase has no DRM syncobj fd; expose real KCPU sync_file FDs only. */
++      device->drm_syncobj_type.import_opaque_fd = NULL;
++      device->drm_syncobj_type.export_opaque_fd = NULL;
++   }
++
+    device->sync_types[sync_type_count++] = &device->drm_syncobj_type;
+ 
+    if (arch >= 10) {
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index f9173c4..9ef1f01 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -718,9 +718,9 @@ panvk_per_arch(get_physical_device_features)(
+       .nestedCommandBufferSimultaneousUse = PAN_ARCH >= 10,
+ 
+       /* VK_EXT_map_memory_placed */
+-      .memoryMapPlaced = true,
++      .memoryMapPlaced = !is_kbase,
+       .memoryMapRangePlaced = false,
+-      .memoryUnmapReserve = true,
++      .memoryUnmapReserve = !is_kbase,
+ 
+       /* VK_EXT_non_seamless_cube_map */
+       .nonSeamlessCubeMap = true,

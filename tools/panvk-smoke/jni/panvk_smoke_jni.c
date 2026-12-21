@@ -29,6 +29,7 @@
 
 #include "phase3_gpu_tests.h"
 #include "phase4_wsi_tests.h"
+#include "phase5_emu_tests.h"
 
 /* Minimal Android hwvulkan HAL ABI (matching AOSP hardware/hwvulkan.h LP64). */
 struct panvk_hw_module_t;
@@ -291,7 +292,7 @@ Java_dev_panvkg720_smoke_MainActivity_runVulkanSmoke(JNIEnv *env, jobject thiz,
       }
    }
 
-   lb_appendf(&b, "PANVK-G720 Phase 4 WSI/AHB/AFBC Test v0.4.0\n");
+   lb_appendf(&b, "PANVK-G720 Phase 5 Emulator Readiness Test v0.5.0\n");
    lb_appendf(&b, "================================================================\n");
    lb_appendf(&b, "  1. DLOPEN & ANDROID VULKAN HAL (HMI)\n");
    lb_appendf(&b, "================================================================\n");
@@ -563,6 +564,13 @@ Java_dev_panvkg720_smoke_MainActivity_runVulkanSmoke(JNIEnv *env, jobject thiz,
       "VK_KHR_external_fence_fd",
       "VK_EXT_queue_family_foreign",
    };
+   VkPhysicalDeviceFeatures enabled_feats = {
+      .textureCompressionBC = feats2.features.textureCompressionBC,
+      .logicOp = feats2.features.logicOp,
+      .dualSrcBlend = feats2.features.dualSrcBlend,
+      .depthClamp = feats2.features.depthClamp,
+      .multiDrawIndirect = feats2.features.multiDrawIndirect,
+   };
    VkDeviceCreateInfo dev_ci = {
       .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
       .pNext = &feat12,
@@ -570,6 +578,7 @@ Java_dev_panvkg720_smoke_MainActivity_runVulkanSmoke(JNIEnv *env, jobject thiz,
       .pQueueCreateInfos = &q_ci,
       .enabledExtensionCount = (uint32_t)(sizeof(kDevExts) / sizeof(kDevExts[0])),
       .ppEnabledExtensionNames = kDevExts,
+      .pEnabledFeatures = &enabled_feats,
    };
    VkDevice device = VK_NULL_HANDLE;
    vr = p_vkCreateDevice(pdev, &dev_ci, NULL, &device);
@@ -960,9 +969,26 @@ Java_dev_panvkg720_smoke_MainActivity_runVulkanSmoke(JNIEnv *env, jobject thiz,
    };
    run_phase4_wsi_suite(&p4_env);
 
+   struct smoke_phase5_env p5_env = {
+      .instance = instance,
+      .pdev = pdev,
+      .get_inst_proc = get_inst_proc,
+      .device = device,
+      .queue = queue,
+      .get_dev_proc = p_vkGetDeviceProcAddr,
+      .mem_props = &mem_props,
+      .compute_spv = kSmokeComputeSpv,
+      .compute_spv_bytes = sizeof(kSmokeComputeSpv),
+      .logf = lb_appendf_cb,
+      .log_ctx = &b,
+      .passed = &passed,
+      .failed = &failed,
+   };
+   run_phase5_emu_suite(&p5_env);
+
    /* ====================================================================== */
    lb_appendf(&b, "\n================================================================\n");
-   lb_appendf(&b, "  15. CLEAN TEARDOWN\n");
+   lb_appendf(&b, "  19. CLEAN TEARDOWN\n");
    lb_appendf(&b, "================================================================\n");
 
    p_vkDestroyDevice(device, NULL);
@@ -979,7 +1005,7 @@ done:
       ANativeWindow_release(native_win);
 
    lb_appendf(&b, "\n================================================================\n");
-   lb_appendf(&b, "  RESULTADO FASE 4: %d PASS / %d FAIL\n", passed, failed);
+   lb_appendf(&b, "  RESULTADO FASE 5: %d PASS / %d FAIL\n", passed, failed);
    lb_appendf(&b, "================================================================\n");
 
    append_mesa_logcat(&b);
