@@ -10,7 +10,7 @@
 #include "smoke_shaders.h"
 
 #include <android/hardware_buffer.h>
-#include <android/surface_control.h>
+#include <android/rect.h>
 #include <dlfcn.h>
 #include <inttypes.h>
 #include <math.h>
@@ -22,6 +22,51 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+
+/*
+ * Explicit pure-C declarations for Android NDK SurfaceControl APIs (API 29+,
+ * libandroid.so). Avoids including <android/surface_control.h>, which in NDK
+ * r27 (e.g. GitHub Actions preinstalled NDK 27.3) had an unguarded C++
+ * `const ARect&` parameter in ASurfaceTransaction_setGeometry().
+ */
+typedef struct ASurfaceControl ASurfaceControl;
+typedef struct ASurfaceTransaction ASurfaceTransaction;
+
+enum {
+   ASURFACE_TRANSACTION_VISIBILITY_HIDE = 0,
+   ASURFACE_TRANSACTION_VISIBILITY_SHOW = 1,
+};
+
+enum {
+   ASURFACE_TRANSACTION_TRANSPARENCY_TRANSPARENT = 0,
+   ASURFACE_TRANSACTION_TRANSPARENCY_TRANSLUCENT = 1,
+   ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE = 2,
+};
+
+extern ASurfaceControl *ASurfaceControl_createFromWindow(
+   ANativeWindow *parent, const char *debug_name);
+extern void ASurfaceControl_release(ASurfaceControl *surface_control);
+extern ASurfaceTransaction *ASurfaceTransaction_create(void);
+extern void ASurfaceTransaction_delete(ASurfaceTransaction *transaction);
+extern void ASurfaceTransaction_apply(ASurfaceTransaction *transaction);
+extern void ASurfaceTransaction_reparent(ASurfaceTransaction *transaction,
+                                         ASurfaceControl *surface_control,
+                                         ASurfaceControl *new_parent);
+extern void ASurfaceTransaction_setVisibility(ASurfaceTransaction *transaction,
+                                              ASurfaceControl *surface_control,
+                                              int8_t visibility);
+extern void ASurfaceTransaction_setBufferTransparency(
+   ASurfaceTransaction *transaction, ASurfaceControl *surface_control,
+   int8_t transparency);
+extern void ASurfaceTransaction_setGeometry(ASurfaceTransaction *transaction,
+                                            ASurfaceControl *surface_control,
+                                            const ARect *source,
+                                            const ARect *destination,
+                                            int32_t transform);
+extern void ASurfaceTransaction_setBuffer(ASurfaceTransaction *transaction,
+                                          ASurfaceControl *surface_control,
+                                          AHardwareBuffer *buffer,
+                                          int acquire_fence_fd);
 
 /* =========================================================================
  * VK_ANDROID_native_buffer ABI definitions (AOSP / Mesa spec v11)
