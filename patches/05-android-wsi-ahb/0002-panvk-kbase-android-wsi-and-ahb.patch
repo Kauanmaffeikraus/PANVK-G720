@@ -1,0 +1,428 @@
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index 23fb4ae..c8c83ee 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -50,6 +50,13 @@ struct kbase_kmod_dev {
+    /* Bitmask of CSG handles reported as fatal via /dev/mali0 notifications. */
+    simple_mtx_t notif_lock;
+    uint64_t fatal_group_mask[4];
++
++   /* Dedicated KCPU queue for synchronous MAP_IMPORT / UNMAP_IMPORT_FORCE of
++    * imported dma-buf (UMM) handles into the GPU MMU page tables.
++    */
++   simple_mtx_t kcpu_lock;
++   uint8_t kcpu_queue_id;
++   bool has_kcpu_queue;
+ };
+ 
+ struct kbase_kmod_bo {
+@@ -59,6 +66,7 @@ struct kbase_kmod_bo {
+    void *cpu_addr;
+    uint64_t kbase_flags;
+    bool is_same_va;
++   bool kcpu_mapped;
+ };
+ 
+ struct kbase_kmod_vm {
+@@ -477,6 +485,7 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
+    kbase_dev->tracking_page = tracking_page;
+    kbase_dev->next_bo_handle = 0;
+    simple_mtx_init(&kbase_dev->notif_lock, mtx_plain);
++   simple_mtx_init(&kbase_dev->kcpu_lock, mtx_plain);
+ 
+    struct pan_kmod_driver drv_info = {
+       .version = {
+@@ -487,6 +496,7 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
+ 
+    struct util_sync_provider *sync_ops = kbase_sync_provider_create();
+    if (!sync_ops) {
++      simple_mtx_destroy(&kbase_dev->kcpu_lock);
+       simple_mtx_destroy(&kbase_dev->notif_lock);
+       pan_kmod_free(allocator, kbase_dev);
+       munmap(tracking_page, page_size);
+@@ -497,6 +507,7 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
+    if (pan_kmod_dev_init(&kbase_dev->base, fd, flags, &drv_info, allocator,
+                          &kbase_kmod_ops, sync_ops)) {
+       sync_ops->finalize(sync_ops);
++      simple_mtx_destroy(&kbase_dev->kcpu_lock);
+       simple_mtx_destroy(&kbase_dev->notif_lock);
+       pan_kmod_free(allocator, kbase_dev);
+       munmap(tracking_page, page_size);
+@@ -535,12 +546,22 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
+    if (user_reg != MAP_FAILED)
+       kbase_dev->user_reg_page = (volatile uint32_t *)user_reg;
+ 
++   struct kbase_ioctl_kcpu_queue_new kcpu_req = {0};
++   if (kbase_ioctl(fd, KBASE_IOCTL_KCPU_QUEUE_CREATE, &kcpu_req) == 0) {
++      kbase_dev->kcpu_queue_id = kcpu_req.id;
++      kbase_dev->has_kcpu_queue = true;
++   } else {
++      mesa_logw("kbase: KCPU_QUEUE_CREATE failed (UMM map may fail): %s",
++                strerror(errno));
++   }
++
+    mesa_logi("kbase: initialized CSF uAPI %u.%u, gpu_id=0x%" PRIx64
+-             ", variant=%u, cs_regs=%u, sb=%u, csg=%u",
++             ", variant=%u, cs_regs=%u, sb=%u, csg=%u, kcpu=%d",
+              ver.major, ver.minor, kbase_dev->base.props.gpu_id,
+              kbase_dev->base.props.gpu_variant, kbase_dev->csif.cs_reg_count,
+              kbase_dev->csif.scoreboard_slot_count,
+-             kbase_dev->csif.csg_slot_count);
++             kbase_dev->csif.csg_slot_count,
++             kbase_dev->has_kcpu_queue ? (int)kbase_dev->kcpu_queue_id : -1);
+ 
+    return &kbase_dev->base;
+ 
+@@ -548,6 +569,7 @@ err_cleanup:
+    /* Do not close fd on creation failure; caller handles it on NULL return. */
+    kbase_dev->base.flags &= ~PAN_KMOD_DEV_FLAG_OWNS_FD;
+    pan_kmod_dev_cleanup(&kbase_dev->base);
++   simple_mtx_destroy(&kbase_dev->kcpu_lock);
+    simple_mtx_destroy(&kbase_dev->notif_lock);
+    munmap(tracking_page, page_size);
+    pan_kmod_free(allocator, kbase_dev);
+@@ -560,12 +582,21 @@ kbase_kmod_dev_destroy(struct pan_kmod_dev *dev)
+    struct kbase_kmod_dev *kbase_dev =
+       container_of(dev, struct kbase_kmod_dev, base);
+ 
++   if (kbase_dev->has_kcpu_queue) {
++      struct kbase_ioctl_kcpu_queue_delete del = {
++         .id = kbase_dev->kcpu_queue_id,
++      };
++      (void)kbase_ioctl(dev->fd, KBASE_IOCTL_KCPU_QUEUE_DELETE, &del);
++      kbase_dev->has_kcpu_queue = false;
++   }
++
+    if (kbase_dev->user_reg_page)
+       munmap((void *)kbase_dev->user_reg_page, kbase_dev->page_size);
+ 
+    if (kbase_dev->tracking_page)
+       munmap(kbase_dev->tracking_page, kbase_dev->page_size);
+ 
++   simple_mtx_destroy(&kbase_dev->kcpu_lock);
+    simple_mtx_destroy(&kbase_dev->notif_lock);
+    pan_kmod_dev_cleanup(dev);
+    pan_kmod_free(dev->allocator, kbase_dev);
+@@ -673,15 +704,54 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm,
+    return &kbase_bo->base;
+ }
+ 
++static int
++kbase_kmod_kcpu_map_import(struct kbase_kmod_dev *kbase_dev, uint64_t gpu_va,
++                           bool map)
++{
++   if (!kbase_dev->has_kcpu_queue)
++      return 0;
++
++   struct base_kcpu_command cmd = {
++      .type = map ? BASE_KCPU_COMMAND_TYPE_MAP_IMPORT
++                  : BASE_KCPU_COMMAND_TYPE_UNMAP_IMPORT_FORCE,
++      .info.import.handle = gpu_va,
++   };
++   struct kbase_ioctl_kcpu_queue_enqueue enq = {
++      .addr = (uint64_t)(uintptr_t)&cmd,
++      .nr_commands = 1,
++      .id = kbase_dev->kcpu_queue_id,
++   };
++
++   simple_mtx_lock(&kbase_dev->kcpu_lock);
++   int ret = kbase_ioctl(kbase_dev->base.fd, KBASE_IOCTL_KCPU_QUEUE_ENQUEUE,
++                         &enq);
++   simple_mtx_unlock(&kbase_dev->kcpu_lock);
++
++   if (ret != 0) {
++      mesa_loge("kbase: KCPU %s(va=0x%" PRIx64 ", qid=%u) failed: %s",
++                map ? "MAP_IMPORT" : "UNMAP_IMPORT_FORCE",
++                gpu_va, kbase_dev->kcpu_queue_id, strerror(errno));
++   }
++   return ret;
++}
++
+ static void
+ kbase_kmod_bo_free(struct pan_kmod_bo *bo)
+ {
+    struct kbase_kmod_bo *kbase_bo =
+       container_of(bo, struct kbase_kmod_bo, base);
+    struct pan_kmod_dev *dev = bo->dev;
++   struct kbase_kmod_dev *kbase_dev =
++      container_of(dev, struct kbase_kmod_dev, base);
+ 
+    pan_kmod_bo_cleanup(bo);
+ 
++   /* Release the sticky GPU MMU mapping BEFORE unmapping the VA region so
++    * mali_kbase drops no_user_free and releases the dma-buf attachment.
++    */
++   if (kbase_bo->kcpu_mapped)
++      (void)kbase_kmod_kcpu_map_import(kbase_dev, kbase_bo->gpu_va, false);
++
+    if (kbase_bo->is_same_va) {
+       if (kbase_bo->cpu_addr)
+          munmap(kbase_bo->cpu_addr, (size_t)bo->size);
+@@ -705,34 +775,45 @@ kbase_kmod_bo_import(struct pan_kmod_dev *dev, int dmabuf_fd)
+       container_of(dev, struct kbase_kmod_dev, base);
+ 
+    int fd_val = dmabuf_fd;
+-   uint64_t req_flags = BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR |
+-                        BASE_MEM_PROT_CPU_RD | BASE_MEM_PROT_CPU_WR |
+-                        BASE_MEM_COHERENT_LOCAL | BASE_MEM_IMPORT_SHARED;
+-
+-   union kbase_ioctl_mem_import imp = {
+-      .in = {
+-         .flags = req_flags,
+-         .phandle = (uint64_t)(uintptr_t)&fd_val,
+-         .type = BASE_MEM_IMPORT_TYPE_UMM,
+-      },
++   const uint64_t flag_attempts[] = {
++      BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR |
++         BASE_MEM_PROT_CPU_RD | BASE_MEM_PROT_CPU_WR |
++         BASE_MEM_COHERENT_LOCAL | BASE_MEM_IMPORT_SHARED |
++         BASE_MEM_IMPORT_SYNC_ON_MAP_UNMAP,
++      BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR |
++         BASE_MEM_PROT_CPU_RD | BASE_MEM_PROT_CPU_WR |
++         BASE_MEM_COHERENT_LOCAL | BASE_MEM_IMPORT_SHARED,
++      BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR |
++         BASE_MEM_COHERENT_LOCAL | BASE_MEM_IMPORT_SHARED |
++         BASE_MEM_IMPORT_SYNC_ON_MAP_UNMAP,
++      BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR |
++         BASE_MEM_COHERENT_LOCAL | BASE_MEM_IMPORT_SHARED,
+    };
+ 
+-   bool cpu_accessible = true;
+-   if (kbase_ioctl(dev->fd, KBASE_IOCTL_MEM_IMPORT, &imp) != 0) {
+-      /* Retry GPU-only if the dma-buf disallows CPU mapping. */
+-      cpu_accessible = false;
++   union kbase_ioctl_mem_import imp;
++   bool imported = false;
++   bool cpu_accessible = false;
++
++   for (unsigned i = 0; i < ARRAY_SIZE(flag_attempts); i++) {
+       memset(&imp, 0, sizeof(imp));
+-      imp.in.flags = BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR |
+-                     BASE_MEM_COHERENT_LOCAL | BASE_MEM_IMPORT_SHARED;
++      imp.in.flags = flag_attempts[i];
+       imp.in.phandle = (uint64_t)(uintptr_t)&fd_val;
+       imp.in.type = BASE_MEM_IMPORT_TYPE_UMM;
+-      if (kbase_ioctl(dev->fd, KBASE_IOCTL_MEM_IMPORT, &imp) != 0) {
+-         mesa_loge("kbase: KBASE_IOCTL_MEM_IMPORT(fd=%d) failed: %s",
+-                   dmabuf_fd, strerror(errno));
+-         return NULL;
++      if (kbase_ioctl(dev->fd, KBASE_IOCTL_MEM_IMPORT, &imp) == 0) {
++         imported = true;
++         cpu_accessible =
++            (imp.out.flags & (BASE_MEM_PROT_CPU_RD | BASE_MEM_PROT_CPU_WR)) ==
++            (BASE_MEM_PROT_CPU_RD | BASE_MEM_PROT_CPU_WR);
++         break;
+       }
+    }
+ 
++   if (!imported) {
++      mesa_loge("kbase: KBASE_IOCTL_MEM_IMPORT(fd=%d) failed: %s",
++                dmabuf_fd, strerror(errno));
++      return NULL;
++   }
++
+    uint64_t size = imp.out.va_pages * kbase_dev->page_size;
+    uint64_t gpu_va = imp.out.gpu_va;
+    void *cpu_addr = NULL;
+@@ -758,8 +839,23 @@ kbase_kmod_bo_import(struct pan_kmod_dev *dev, int dmabuf_fd)
+       is_same_va = true;
+    }
+ 
++   /* On CSF mali_kbase, MEM_IMPORT(UMM) attaches the dma-buf and reserves its
++    * VA range, but the physical pages are only installed into the GPU MMU page
++    * tables once KCPU MAP_IMPORT acquires the sticky resource.
++    */
++   if (kbase_kmod_kcpu_map_import(kbase_dev, gpu_va, true) != 0) {
++      if (is_same_va) {
++         munmap(cpu_addr, (size_t)size);
++      } else {
++         struct kbase_ioctl_mem_free free_req = {.gpu_addr = gpu_va};
++         (void)kbase_ioctl(dev->fd, KBASE_IOCTL_MEM_FREE, &free_req);
++      }
++      return NULL;
++   }
++
+    struct kbase_kmod_bo *kbase_bo = pan_kmod_dev_alloc(dev, sizeof(*kbase_bo));
+    if (!kbase_bo) {
++      (void)kbase_kmod_kcpu_map_import(kbase_dev, gpu_va, false);
+       if (is_same_va) {
+          munmap(cpu_addr, (size_t)size);
+       } else {
+@@ -774,12 +870,15 @@ kbase_kmod_bo_import(struct pan_kmod_dev *dev, int dmabuf_fd)
+    uint32_t bo_flags = PAN_KMOD_BO_FLAG_IMPORTED;
+    if (!cpu_accessible)
+       bo_flags |= PAN_KMOD_BO_FLAG_NO_MMAP;
++   else if (imp.out.flags & BASE_MEM_CACHED_CPU)
++      bo_flags |= PAN_KMOD_BO_FLAG_WB_MMAP;
+ 
+    pan_kmod_bo_init(&kbase_bo->base, dev, NULL, size, bo_flags, handle);
+    kbase_bo->gpu_va = gpu_va;
+    kbase_bo->cpu_addr = cpu_addr;
+    kbase_bo->kbase_flags = imp.out.flags;
+    kbase_bo->is_same_va = is_same_va;
++   kbase_bo->kcpu_mapped = kbase_dev->has_kcpu_queue;
+ 
+    struct pan_kmod_bo **slot =
+       util_sparse_array_get(&dev->handle_to_bo.array, handle);
+@@ -807,6 +906,11 @@ kbase_kmod_bo_mmap(struct pan_kmod_bo *bo, int prot, int flags, void *host_addr)
+    struct kbase_kmod_bo *kbase_bo =
+       container_of(bo, struct kbase_kmod_bo, base);
+ 
++   if (bo->flags & PAN_KMOD_BO_FLAG_NO_MMAP) {
++      errno = EACCES;
++      return MAP_FAILED;
++   }
++
+    if (host_addr != NULL || (flags & MAP_FIXED)) {
+       errno = EOPNOTSUPP;
+       return MAP_FAILED;
+diff --git a/src/panfrost/lib/kmod/kbase_sync_provider.c b/src/panfrost/lib/kmod/kbase_sync_provider.c
+index 4c9c922..4ea4805 100644
+--- a/src/panfrost/lib/kmod/kbase_sync_provider.c
++++ b/src/panfrost/lib/kmod/kbase_sync_provider.c
+@@ -477,14 +477,27 @@ kbase_sync_transfer(struct util_sync_provider *p, uint32_t dst_handle,
+       }
+    }
+ 
+-   if (dst->sync_file_fd >= 0)
+-      close(dst->sync_file_fd);
+-   dst->sync_file_fd = dup_fd;
+-
+    if (dst_point > 0) {
++      if (dup_fd >= 0) {
++         if (dst->sync_file_fd >= 0) {
++            int merged = sync_merge("kbase_sync", dst->sync_file_fd, dup_fd);
++            close(dup_fd);
++            if (merged < 0) {
++               pthread_mutex_unlock(&t->lock);
++               return -1;
++            }
++            close(dst->sync_file_fd);
++            dst->sync_file_fd = merged;
++         } else {
++            dst->sync_file_fd = dup_fd;
++         }
++      }
+       if (syncobj_is_ready_locked(src, src_point) && dst_point > dst->value)
+          dst->value = dst_point;
+    } else {
++      if (dst->sync_file_fd >= 0)
++         close(dst->sync_file_fd);
++      dst->sync_file_fd = dup_fd;
+       dst->value = syncobj_is_ready_locked(src, src_point) ? 1 : 0;
+    }
+ 
+diff --git a/src/panfrost/lib/pan_mod.c b/src/panfrost/lib/pan_mod.c
+index 3ad382d..80ae197 100644
+--- a/src/panfrost/lib/pan_mod.c
++++ b/src/panfrost/lib/pan_mod.c
+@@ -124,22 +124,22 @@ pan_mod_afbc_init_slice_layout(
+          return false;
+       }
+ 
+-      slayout->afbc.header.row_stride_B =
+-         pan_afbc_row_stride(props->format, props->modifier, width_from_wsi_row_stride);
+-      if (slayout->afbc.header.row_stride_B & row_align_mask) {
+-         mesa_loge("WSI pitch not properly aligned");
+-         return false;
+-      }
+-
+       slayout->offset_B = layout_constraints->offset_B;
+       if (slayout->offset_B & offset_align_mask) {
+          mesa_loge("WSI offset not properly aligned");
+          return false;
+       }
+ 
+-      /* If this is not a strict import, ignore the WSI row pitch and use
+-       * the resource width to get the size. */
+-      if (!layout_constraints->strict) {
++      if (layout_constraints->strict) {
++         slayout->afbc.header.row_stride_B =
++            pan_afbc_row_stride(props->format, props->modifier, width_from_wsi_row_stride);
++         if (slayout->afbc.header.row_stride_B & row_align_mask) {
++            mesa_loge("WSI pitch not properly aligned");
++            return false;
++         }
++      } else {
++         /* If this is not a strict import, ignore the WSI row pitch and use
++          * the resource width to get the size. */
+          slayout->afbc.header.row_stride_B = ALIGN_POT(
+             pan_afbc_row_stride(props->format, props->modifier, aligned_extent_px.width),
+             row_align_mask + 1);
+diff --git a/src/panfrost/vulkan/panvk_android.c b/src/panfrost/vulkan/panvk_android.c
+index 362c6f2..2534bf8 100644
+--- a/src/panfrost/vulkan/panvk_android.c
++++ b/src/panfrost/vulkan/panvk_android.c
+@@ -15,6 +15,7 @@
+ #include "vk_android.h"
+ #include "vk_device_memory.h"
+ #include "vk_util.h"
++#include "util/u_gralloc/u_gralloc.h"
+ 
+ bool
+ panvk_android_is_gralloc_image(const VkImageCreateInfo *pCreateInfo)
+@@ -190,7 +191,7 @@ panvk_android_get_wsi_memory(struct panvk_device *dev,
+                              VkDeviceMemory *out_mem_handle)
+ {
+    VK_FROM_HANDLE(panvk_image, img, bind_info->image);
+-   VkImageCreateInfo *create_info = img->vk.android_deferred_create_info;
++   const VkImageCreateInfo *create_info = img->vk.android_deferred_create_info;
+    VkResult result;
+ 
+    assert(create_info);
+@@ -198,14 +199,16 @@ panvk_android_get_wsi_memory(struct panvk_device *dev,
+    const VkNativeBufferANDROID *anb =
+       vk_find_struct_const(bind_info->pNext, NATIVE_BUFFER_ANDROID);
+ 
+-   /* Inject ANB into the deferred pNext chain to leverage the existing common
+-    * Android helper vk_android_get_anb_layout, which could be refactored to
+-    * take ANB directly instead.
++   /* Inject ANB into a stack copy of the deferred create_info so we never
++    * leave dangling stack pointers on img->vk.android_deferred_create_info.
+     */
+    VkNativeBufferANDROID local_anb = *anb;
+    local_anb.pNext = create_info->pNext;
+-   create_info->pNext = &local_anb;
+-   result = panvk_android_anb_init(dev, create_info, img);
++   VkImageCreateInfo local_create = *create_info;
++   local_create.pNext = &local_anb;
++   local_create.tiling = img->vk.tiling =
++      VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
++   result = panvk_android_anb_init(dev, &local_create, img);
+    if (result != VK_SUCCESS)
+       return result;
+ 
+@@ -233,15 +236,19 @@ panvk_android_ahb_image_init(struct AHardwareBuffer *ahb,
+       vk_android_get_ahb_layout(ahb, &mod_info, layouts, PANVK_MAX_PLANES);
+    if (result != VK_SUCCESS)
+       return result;
+-   __vk_append_struct(img->vk.android_deferred_create_info, &mod_info);
+ 
++   mod_info.pNext = img->vk.android_deferred_create_info->pNext;
+    VkExternalMemoryImageCreateInfo external_info = {
+       .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
++      .pNext = &mod_info,
+       .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+    };
+-   __vk_append_struct(img->vk.android_deferred_create_info, &external_info);
++   VkImageCreateInfo local_create = *img->vk.android_deferred_create_info;
++   local_create.pNext = &external_info;
++   local_create.tiling = img->vk.tiling =
++      VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+ 
+-   result = panvk_image_init(img, img->vk.android_deferred_create_info);
++   result = panvk_image_init(img, &local_create);
+    if (result != VK_SUCCESS)
+       return result;
+ 
+@@ -258,7 +265,9 @@ panvk_android_import_ahb_memory(VkDevice device,
+    VK_FROM_HANDLE(vk_device, dev, device);
+    const native_handle_t *handle = AHardwareBuffer_getNativeHandle(ahb);
+    assert(handle && handle->numFds > 0);
+-   int dma_buf_fd = handle->data[0];
++   int dma_buf_fd = u_gralloc_get_dmabuf_fd(handle);
++   if (dma_buf_fd < 0)
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    VkResult result;
+ 
+    VkImage img_handle = VK_NULL_HANDLE;

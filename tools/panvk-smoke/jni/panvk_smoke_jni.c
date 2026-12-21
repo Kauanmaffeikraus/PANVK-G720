@@ -23,9 +23,12 @@
 #include <unistd.h>
 
 #define VK_NO_PROTOTYPES
+#define VK_USE_PLATFORM_ANDROID_KHR
 #include <vulkan/vulkan.h>
+#include <android/native_window_jni.h>
 
 #include "phase3_gpu_tests.h"
+#include "phase4_wsi_tests.h"
 
 /* Minimal Android hwvulkan HAL ABI (matching AOSP hardware/hwvulkan.h LP64). */
 struct panvk_hw_module_t;
@@ -217,16 +220,28 @@ try_dlopen(struct log_buf *b, const char *label, const char *path, int flags)
    return h;
 }
 
+JNIEXPORT void JNICALL
+Java_dev_panvkg720_smoke_MainActivity_releaseSurfaceControl(JNIEnv *env,
+                                                            jobject thiz)
+{
+   (void)env;
+   (void)thiz;
+   phase4_release_surface_control();
+}
+
 JNIEXPORT jstring JNICALL
 Java_dev_panvkg720_smoke_MainActivity_runVulkanSmoke(JNIEnv *env, jobject thiz,
                                                      jstring j_lib_dir,
                                                      jstring j_source_dir,
-                                                     jstring j_java_load_status)
+                                                     jstring j_java_load_status,
+                                                     jobject j_surface)
 {
    (void)thiz;
    struct log_buf b = {0};
    int passed = 0;
    int failed = 0;
+   ANativeWindow *native_win =
+      j_surface ? ANativeWindow_fromSurface(env, j_surface) : NULL;
 
    setenv("PANVK_DEBUG", "startup", 1);
 
@@ -276,7 +291,7 @@ Java_dev_panvkg720_smoke_MainActivity_runVulkanSmoke(JNIEnv *env, jobject thiz,
       }
    }
 
-   lb_appendf(&b, "PANVK-G720 Phase 3 GPU Execution Test v0.3.0\n");
+   lb_appendf(&b, "PANVK-G720 Phase 4 WSI/AHB/AFBC Test v0.4.0\n");
    lb_appendf(&b, "================================================================\n");
    lb_appendf(&b, "  1. DLOPEN & ANDROID VULKAN HAL (HMI)\n");
    lb_appendf(&b, "================================================================\n");
@@ -538,11 +553,23 @@ Java_dev_panvkg720_smoke_MainActivity_runVulkanSmoke(JNIEnv *env, jobject thiz,
       .timelineSemaphore = VK_TRUE,
       .bufferDeviceAddress = VK_TRUE,
    };
+   static const char *const kDevExts[] = {
+      "VK_ANDROID_native_buffer",
+      "VK_ANDROID_external_memory_android_hardware_buffer",
+      "VK_KHR_external_memory_fd",
+      "VK_EXT_external_memory_dma_buf",
+      "VK_EXT_image_drm_format_modifier",
+      "VK_KHR_external_semaphore_fd",
+      "VK_KHR_external_fence_fd",
+      "VK_EXT_queue_family_foreign",
+   };
    VkDeviceCreateInfo dev_ci = {
       .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
       .pNext = &feat12,
       .queueCreateInfoCount = 1,
       .pQueueCreateInfos = &q_ci,
+      .enabledExtensionCount = (uint32_t)(sizeof(kDevExts) / sizeof(kDevExts[0])),
+      .ppEnabledExtensionNames = kDevExts,
    };
    VkDevice device = VK_NULL_HANDLE;
    vr = p_vkCreateDevice(pdev, &dev_ci, NULL, &device);
@@ -920,9 +947,22 @@ Java_dev_panvkg720_smoke_MainActivity_runVulkanSmoke(JNIEnv *env, jobject thiz,
    };
    run_phase3_gpu_suite(&p3_env);
 
+   struct smoke_phase4_env p4_env = {
+      .device = device,
+      .queue = queue,
+      .get_dev_proc = p_vkGetDeviceProcAddr,
+      .mem_props = &mem_props,
+      .window = native_win,
+      .logf = lb_appendf_cb,
+      .log_ctx = &b,
+      .passed = &passed,
+      .failed = &failed,
+   };
+   run_phase4_wsi_suite(&p4_env);
+
    /* ====================================================================== */
    lb_appendf(&b, "\n================================================================\n");
-   lb_appendf(&b, "  11. CLEAN TEARDOWN\n");
+   lb_appendf(&b, "  15. CLEAN TEARDOWN\n");
    lb_appendf(&b, "================================================================\n");
 
    p_vkDestroyDevice(device, NULL);
@@ -935,8 +975,11 @@ Java_dev_panvkg720_smoke_MainActivity_runVulkanSmoke(JNIEnv *env, jobject thiz,
    passed++;
 
 done:
+   if (native_win)
+      ANativeWindow_release(native_win);
+
    lb_appendf(&b, "\n================================================================\n");
-   lb_appendf(&b, "  RESULTADO FASE 3: %d PASS / %d FAIL\n", passed, failed);
+   lb_appendf(&b, "  RESULTADO FASE 4: %d PASS / %d FAIL\n", passed, failed);
    lb_appendf(&b, "================================================================\n");
 
    append_mesa_logcat(&b);

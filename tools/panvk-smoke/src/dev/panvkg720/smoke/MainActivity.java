@@ -9,8 +9,12 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.os.Bundle;
 import android.view.Gravity;
+import android.view.Surface;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
 import android.view.ViewGroup;
 import android.widget.Button;
+import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -21,13 +25,20 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
 
-public class MainActivity extends Activity {
+public class MainActivity extends Activity implements SurfaceHolder.Callback {
     static {
         System.loadLibrary("panvk_smoke_jni");
     }
 
-    private native String runVulkanSmoke(String nativeLibDir, String sourceDir, String javaLoadStatus);
+    private native String runVulkanSmoke(
+            String nativeLibDir, String sourceDir, String javaLoadStatus, Surface surface);
 
+    private native void releaseSurfaceControl();
+
+    private SurfaceView surfaceView;
+    private volatile Surface activeSurface = null;
+    private volatile boolean running = false;
+    private boolean autoStarted = false;
     private TextView outputView;
     private String lastReport = "";
 
@@ -45,23 +56,23 @@ public class MainActivity extends Activity {
         root.setFitsSystemWindows(true);
 
         TextView title = new TextView(this);
-        title.setText("PANVK-G720 Vulkan Smoke Test (Fase 3)");
+        title.setText("PANVK-G720 Vulkan WSI / AFBC (Fase 4)");
         title.setTextColor(Color.parseColor("#F1F5F9"));
         title.setTextSize(18f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         root.addView(title);
 
         TextView subtitle = new TextView(this);
-        subtitle.setText("Execução real na GPU Mali-G720 (Compute + Triângulo + Textura/MSAA + Sync)");
+        subtitle.setText("Mali-G720 GPU + AHB Linear/AFBC + SurfaceFlinger Zero-Copy ao vivo");
         subtitle.setTextColor(Color.parseColor("#94A3B8"));
         subtitle.setTextSize(12f);
-        subtitle.setPadding(0, (int) (2 * density), 0, (int) (10 * density));
+        subtitle.setPadding(0, (int) (2 * density), 0, (int) (8 * density));
         root.addView(subtitle);
 
         LinearLayout btnRow = new LinearLayout(this);
         btnRow.setOrientation(LinearLayout.HORIZONTAL);
         btnRow.setGravity(Gravity.CENTER_VERTICAL);
-        btnRow.setPadding(0, 0, 0, (int) (10 * density));
+        btnRow.setPadding(0, 0, 0, (int) (8 * density));
 
         Button rerunBtn = makeButton("Re-run", "#2563EB");
         Button copyBtn = makeButton("Copiar", "#059669");
@@ -82,6 +93,21 @@ public class MainActivity extends Activity {
         btnRow.addView(shareBtn, lastBtnLp);
         root.addView(btnRow);
 
+        FrameLayout surfaceFrame = new FrameLayout(this);
+        surfaceFrame.setBackgroundColor(Color.parseColor("#1E293B"));
+        int border = (int) (2 * density);
+        surfaceFrame.setPadding(border, border, border, border);
+
+        surfaceView = new SurfaceView(this);
+        surfaceView.getHolder().addCallback(this);
+        surfaceFrame.addView(surfaceView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        LinearLayout.LayoutParams surfLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, (int) (185 * density));
+        surfLp.setMargins(0, 0, 0, (int) (8 * density));
+        root.addView(surfaceFrame, surfLp);
+
         ScrollView vScroll = new ScrollView(this);
         vScroll.setBackgroundColor(Color.parseColor("#161B22"));
         vScroll.setPadding((int) (10 * density), (int) (10 * density),
@@ -95,7 +121,7 @@ public class MainActivity extends Activity {
         outputView.setTextSize(11f);
         outputView.setTextColor(Color.parseColor("#E2E8F0"));
         outputView.setTextIsSelectable(true);
-        outputView.setText("Carregando libvulkan_panfrost.so e executando suite GPU Fase 3...");
+        outputView.setText("Aguardando SurfaceView para renderizar PanVK ao vivo (Fase 4)...");
 
         hScroll.addView(outputView);
         vScroll.addView(hScroll);
@@ -105,7 +131,32 @@ public class MainActivity extends Activity {
         root.addView(vScroll, scrollLp);
 
         setContentView(root);
-        executeSmoke();
+    }
+
+    @Override
+    public void surfaceCreated(SurfaceHolder holder) {
+        activeSurface = holder.getSurface();
+        if (!autoStarted) {
+            autoStarted = true;
+            executeSmoke();
+        }
+    }
+
+    @Override
+    public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+        activeSurface = holder.getSurface();
+    }
+
+    @Override
+    public void surfaceDestroyed(SurfaceHolder holder) {
+        activeSurface = null;
+        releaseSurfaceControl();
+    }
+
+    @Override
+    protected void onDestroy() {
+        releaseSurfaceControl();
+        super.onDestroy();
     }
 
     private Button makeButton(String label, String hexColor) {
@@ -118,29 +169,39 @@ public class MainActivity extends Activity {
     }
 
     private void executeSmoke() {
+        if (running) {
+            Toast.makeText(this, "Teste já em execução...", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        running = true;
         final String libDir = getApplicationInfo().nativeLibraryDir;
         final String sourceDir = getApplicationInfo().sourceDir;
-        outputView.setText("Executando suite GPU PanVK kbase (Fase 3)...\n");
+        final Surface surface = activeSurface;
+        outputView.setText("Executando suite GPU + WSI/AHB/AFBC PanVK kbase (Fase 4)...\n");
         new Thread(() -> {
-            String javaLoadStatus;
             try {
-                System.loadLibrary("vulkan_panfrost");
-                javaLoadStatus = "OK";
-            } catch (Throwable t) {
-                javaLoadStatus = t.toString();
+                String javaLoadStatus;
+                try {
+                    System.loadLibrary("vulkan_panfrost");
+                    javaLoadStatus = "OK";
+                } catch (Throwable t) {
+                    javaLoadStatus = t.toString();
+                }
+                String report;
+                try {
+                    report = runVulkanSmoke(libDir, sourceDir, javaLoadStatus, surface);
+                } catch (Throwable t) {
+                    report = "Smoke test crashed with exception: " + t.toString();
+                }
+                String savedNote = saveReportToAppStorage(report);
+                final String full = report + "\n" + savedNote;
+                runOnUiThread(() -> {
+                    lastReport = full;
+                    outputView.setText(full);
+                });
+            } finally {
+                running = false;
             }
-            String report;
-            try {
-                report = runVulkanSmoke(libDir, sourceDir, javaLoadStatus);
-            } catch (Throwable t) {
-                report = "Smoke test crashed with exception: " + t.toString();
-            }
-            String savedNote = saveReportToAppStorage(report);
-            final String full = report + "\n" + savedNote;
-            runOnUiThread(() -> {
-                lastReport = full;
-                outputView.setText(full);
-            });
         }).start();
     }
 
@@ -148,7 +209,7 @@ public class MainActivity extends Activity {
         try {
             File dir = getExternalFilesDir(null);
             if (dir == null) dir = getFilesDir();
-            File out = new File(dir, "panvk-g720-smoke-phase3.txt");
+            File out = new File(dir, "panvk-g720-smoke-phase4.txt");
             try (FileOutputStream fos = new FileOutputStream(out)) {
                 fos.write(report.getBytes(StandardCharsets.UTF_8));
             }
@@ -165,7 +226,7 @@ public class MainActivity extends Activity {
         }
         ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
         if (cm != null) {
-            cm.setPrimaryClip(ClipData.newPlainText("PANVK-G720 Smoke Phase 3", lastReport));
+            cm.setPrimaryClip(ClipData.newPlainText("PANVK-G720 Smoke Phase 4", lastReport));
             Toast.makeText(this, "Relatório copiado! Cole no chat.", Toast.LENGTH_SHORT).show();
         }
     }
@@ -177,7 +238,7 @@ public class MainActivity extends Activity {
         }
         Intent send = new Intent(Intent.ACTION_SEND);
         send.setType("text/plain");
-        send.putExtra(Intent.EXTRA_SUBJECT, "PANVK-G720 Phase 3 GPU Smoke Test");
+        send.putExtra(Intent.EXTRA_SUBJECT, "PANVK-G720 Phase 4 WSI/AHB/AFBC Smoke Test");
         send.putExtra(Intent.EXTRA_TEXT, lastReport);
         startActivity(Intent.createChooser(send, "Compartilhar relatório do smoke test"));
     }

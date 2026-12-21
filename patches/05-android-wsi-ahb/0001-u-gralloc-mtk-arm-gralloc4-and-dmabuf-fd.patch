@@ -1,0 +1,331 @@
+diff --git a/src/util/u_gralloc/u_gralloc.c b/src/util/u_gralloc/u_gralloc.c
+index 960986f..e498e22 100644
+--- a/src/util/u_gralloc/u_gralloc.c
++++ b/src/util/u_gralloc/u_gralloc.c
+@@ -9,6 +9,7 @@
+ 
+ #include <assert.h>
+ #include <errno.h>
++#include <unistd.h>
+ 
+ #include "drm-uapi/drm_fourcc.h"
+ #include "util/log.h"
+@@ -154,3 +155,37 @@ u_gralloc_get_type(struct u_gralloc *gralloc)
+ {
+    return gralloc->type;
+ }
++
++int
++u_gralloc_get_dmabuf_fd(const native_handle_t *handle)
++{
++   if (!handle || handle->numFds <= 0)
++      return -1;
++
++   if (handle->numFds == 1)
++      return handle->data[0];
++
++   /* MediaTek / Arm Gralloc4 handles carry multiple fds (e.g. fd[0] = non-seekable
++    * handle or metadata, fd[1] = actual image dma-buf, fd[2] = 6480B metadata).
++    * Pick the largest seekable fd (restoring its file offset to 0).
++    */
++   int best_fd = -1;
++   off_t best_size = 0;
++
++   for (int i = 0; i < handle->numFds; i++) {
++      int fd = handle->data[i];
++      if (fd < 0)
++         continue;
++
++      off_t size = lseek(fd, 0, SEEK_END);
++      if (size > 0) {
++         (void)lseek(fd, 0, SEEK_SET);
++         if (size > best_size) {
++            best_size = size;
++            best_fd = fd;
++         }
++      }
++   }
++
++   return best_fd >= 0 ? best_fd : handle->data[0];
++}
+diff --git a/src/util/u_gralloc/u_gralloc.h b/src/util/u_gralloc/u_gralloc.h
+index 2b93db1..543afc2 100644
+--- a/src/util/u_gralloc/u_gralloc.h
++++ b/src/util/u_gralloc/u_gralloc.h
+@@ -80,6 +80,8 @@ int u_gralloc_get_front_rendering_usage(struct u_gralloc *gralloc,
+ 
+ int u_gralloc_get_type(struct u_gralloc *gralloc);
+ 
++int u_gralloc_get_dmabuf_fd(const native_handle_t *handle);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/util/u_gralloc/u_gralloc_fallback.c b/src/util/u_gralloc/u_gralloc_fallback.c
+index 44fb32d..8df9a39 100644
+--- a/src/util/u_gralloc/u_gralloc_fallback.c
++++ b/src/util/u_gralloc/u_gralloc_fallback.c
+@@ -17,6 +17,145 @@
+ #include <dlfcn.h>
+ #include <errno.h>
+ #include <string.h>
++#include <unistd.h>
++
++#define ARM_GRALLOC_MAGIC 0x03141592u
++
++struct arm_gralloc_layout {
++   int plane0;
++   int width;
++   int height;
++   int req_format;
++};
++
++/* Known Arm/MediaTek/Exynos Gralloc4 private_handle_t layouts relative to the
++ * 0x03141592 magic word inside native_handle_t::data[].
++ *
++ * Verified on POCO X8 Pro (MediaTek MT6899, Android 17 / HyperOS 4.0):
++ *   numFds = 3 (fd[1] = real dma-buf, fd[2] = 6480B metadata),
++ *   magic at data[21] (ints[18]), layout = { .plane0 = 16, .width = 1,
++ *   .height = 2, .req_format = 3 }, alloc_format at h[plane0 - 5 .. -4].
++ */
++static const struct arm_gralloc_layout arm_gralloc_layouts[] = {
++   /* MediaTek Gralloc4 Android 15-17 (MT6899, Dimensity 8xxx/9xxx) */
++   { .plane0 = 16, .width = 1, .height = 2, .req_format = 3 },
++   /* Legacy MediaTek Gralloc4 */
++   { .plane0 = 21, .width = 2, .height = 3, .req_format = 4 },
++   /* Exynos / Reference Arm Gralloc4 */
++   { .plane0 = 15, .width = 2, .height = 3, .req_format = 4 },
++};
++
++static uint64_t
++arm_gralloc_decode_modifier(uint32_t mod_hi)
++{
++   if (mod_hi == 0)
++      return DRM_FORMAT_MOD_LINEAR;
++
++   /* Arm Gralloc4 v4 (MediaTek Android 15-17): AFBC flags in bits 16..31 of
++    * the upper 32-bit word (bits 48..63 of 64-bit alloc_format):
++    *   0x0001 = AFBC_BASIC
++    *   0x0010 = AFBC_SPLITBLK
++    *   0x0020 = AFBC_WIDEBLK (32x8)
++    *   0x0040 = AFBC_TILED_HEADERS
++    *   0x0400 = AFBC_YUV_TRANSFORM (YTR)
++    *   0x0800 = AFBC_SPARSE
++    * Verified on POCO X8 Pro:
++    *   0x0c310000 (GPU+COMPOSER swapchain) -> 32x8 | SPLIT | YTR | SPARSE
++    *   0x0c410000 (GPU-only)               -> 16x16 | TILED | SC | YTR | SPARSE
++    */
++   uint32_t ext = mod_hi >> 16;
++   if (ext & 0x0001u) {
++      uint64_t afbc = (ext & 0x0020u) ? AFBC_FORMAT_MOD_BLOCK_SIZE_32x8
++                                      : AFBC_FORMAT_MOD_BLOCK_SIZE_16x16;
++      if (ext & 0x0010u)
++         afbc |= AFBC_FORMAT_MOD_SPLIT;
++      if (ext & 0x0040u)
++         afbc |= AFBC_FORMAT_MOD_TILED | AFBC_FORMAT_MOD_SC;
++      if (ext & 0x0400u)
++         afbc |= AFBC_FORMAT_MOD_YTR;
++      if (ext & 0x0800u)
++         afbc |= AFBC_FORMAT_MOD_SPARSE;
++      return DRM_FORMAT_MOD_ARM_AFBC(afbc);
++   }
++
++   /* Legacy Arm/MTK/Exynos Gralloc4 encoding in bits 0..15 of upper 32 bits. */
++   uint32_t low = mod_hi & 0xffffu;
++   switch (low) {
++   case 0x0001u:
++      return DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_16x16 |
++                                     AFBC_FORMAT_MOD_SPARSE |
++                                     AFBC_FORMAT_MOD_YTR);
++   case 0x0002u:
++      return DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_16x16 |
++                                     AFBC_FORMAT_MOD_SPARSE |
++                                     AFBC_FORMAT_MOD_SPLIT);
++   case 0x0003u:
++   case 0x0311u:
++      return DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_32x8 |
++                                     AFBC_FORMAT_MOD_SPARSE |
++                                     AFBC_FORMAT_MOD_SPLIT |
++                                     AFBC_FORMAT_MOD_YTR);
++   case 0x0211u:
++      return DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_32x8 |
++                                     AFBC_FORMAT_MOD_SPARSE |
++                                     AFBC_FORMAT_MOD_SPLIT);
++   case 0x0111u:
++      return DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_16x16 |
++                                     AFBC_FORMAT_MOD_TILED |
++                                     AFBC_FORMAT_MOD_SC |
++                                     AFBC_FORMAT_MOD_SPARSE |
++                                     AFBC_FORMAT_MOD_YTR);
++   default:
++      return DRM_FORMAT_MOD_LINEAR;
++   }
++}
++
++static bool
++parse_arm_gralloc_handle(const native_handle_t *handle, int hal_format,
++                         int fallback_stride,
++                         struct u_gralloc_buffer_basic_info *out)
++{
++   int total = handle->numFds + handle->numInts;
++
++   for (int m = handle->numFds; m < total; m++) {
++      if ((uint32_t)handle->data[m] != ARM_GRALLOC_MAGIC)
++         continue;
++
++      const int *h = &handle->data[m];
++      int avail = total - m;
++
++      for (size_t l = 0; l < ARRAY_SIZE(arm_gralloc_layouts); l++) {
++         const struct arm_gralloc_layout *lay = &arm_gralloc_layouts[l];
++         if (avail <= lay->plane0 + 2)
++            continue;
++
++         int w = h[lay->width];
++         int ht = h[lay->height];
++         int req_fmt = h[lay->req_format];
++         int byte_stride = h[lay->plane0];
++         int alloc_w = h[lay->plane0 + 1];
++         int alloc_h = h[lay->plane0 + 2];
++
++         if (w <= 0 || w > 16384 || ht <= 0 || ht > 16384)
++            continue;
++         if (alloc_w < w || alloc_w > 16384 || alloc_h < ht || alloc_h > 16384)
++            continue;
++         if (byte_stride <= 0 || byte_stride > 16384 * 16)
++            continue;
++         if (hal_format != 0 && req_fmt != hal_format &&
++             hal_format != HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED)
++            continue;
++
++         uint32_t mod_hi = (uint32_t)h[lay->plane0 - 4];
++         out->modifier = arm_gralloc_decode_modifier(mod_hi);
++         out->strides[0] = (byte_stride >= fallback_stride) ? byte_stride
++                                                            : fallback_stride;
++         return true;
++      }
++   }
++
++   return false;
++}
+ 
+ struct fallback_gralloc {
+    struct u_gralloc base;
+@@ -35,10 +174,11 @@ get_native_buffer_fds(const native_handle_t *handle, int fds[3])
+     * to be first. Access it directly to avoid a dependency on specific
+     * gralloc versions.
+     */
+-   for (int i = 0; i < handle->numFds; i++)
++   int count = MIN2(handle->numFds, 3);
++   for (int i = 0; i < count; i++)
+       fds[i] = handle->data[i];
+ 
+-   return handle->numFds;
++   return count;
+ }
+ 
+ static int
+@@ -80,15 +220,15 @@ fallback_gralloc_get_yuv_info(struct u_gralloc *gralloc,
+ 
+    /*
+     * Since this is EGL_NATIVE_BUFFER_ANDROID don't assume that
+-    * the single-fd case cannot happen.  So handle eithe single
++    * the single-fd case cannot happen.  So handle either single
+     * fd or fd-per-plane case:
+     */
+-   if (num_fds == 1) {
+-      out->fds[1] = out->fds[0] = fds[0];
++   if (num_fds == 1 || num_fds != out->num_planes) {
++      int fd = u_gralloc_get_dmabuf_fd(hnd->handle);
++      out->fds[1] = out->fds[0] = fd;
+       if (out->num_planes == 3)
+-         out->fds[2] = fds[0];
++         out->fds[2] = fd;
+    } else {
+-      assert(num_fds == out->num_planes);
+       out->fds[0] = fds[0];
+       out->fds[1] = fds[1];
+       out->fds[2] = fds[2];
+@@ -141,20 +281,36 @@ fallback_gralloc_get_buffer_info(struct u_gralloc *gralloc,
+       return -EINVAL;
+    }
+ 
++   int dmabuf_fd = u_gralloc_get_dmabuf_fd(hnd->handle);
++   if (dmabuf_fd < 0)
++      return -EINVAL;
++
++   off_t fd_size = lseek(dmabuf_fd, 0, SEEK_END);
++   if (fd_size > 0)
++      (void)lseek(dmabuf_fd, 0, SEEK_SET);
++   else
++      fd_size = 0;
++
+    out->drm_fourcc = drm_fourcc;
+    out->modifier = DRM_FORMAT_MOD_INVALID;
+    out->num_planes = num_planes;
+-   out->fds[0] = hnd->handle->data[0];
++   out->fds[0] = dmabuf_fd;
+    out->strides[0] = stride;
++   out->alloc_size = (uint64_t)fd_size;
++   out->layer_count = 1;
+ 
++   if (!parse_arm_gralloc_handle(hnd->handle, hnd->hal_format, stride, out)) {
+ #ifdef HAS_FREEDRENO
+-   uint32_t gmsm = ('g' << 24) | ('m' << 16) | ('s' << 8) | 'm';
+-   if (hnd->handle->numInts >= 2 && hnd->handle->data[hnd->handle->numFds] == gmsm) {
+-      /* This UBWC flag was introduced in a5xx. */
+-      bool ubwc = hnd->handle->data[hnd->handle->numFds + 1] & 0x08000000;
+-      out->modifier = ubwc ? DRM_FORMAT_MOD_QCOM_COMPRESSED : DRM_FORMAT_MOD_LINEAR;
+-   }
++      uint32_t gmsm = ('g' << 24) | ('m' << 16) | ('s' << 8) | 'm';
++      if (hnd->handle->numInts >= 2 && hnd->handle->data[hnd->handle->numFds] == gmsm) {
++         /* This UBWC flag was introduced in a5xx. */
++         bool ubwc = hnd->handle->data[hnd->handle->numFds + 1] & 0x08000000;
++         out->modifier = ubwc ? DRM_FORMAT_MOD_QCOM_COMPRESSED : DRM_FORMAT_MOD_LINEAR;
++      }
+ #endif
++      if (out->modifier == DRM_FORMAT_MOD_INVALID)
++         out->modifier = DRM_FORMAT_MOD_LINEAR;
++   }
+ 
+    return 0;
+ }
+diff --git a/src/vulkan/runtime/vk_android.c b/src/vulkan/runtime/vk_android.c
+index 08ba58d..e1a285b 100644
+--- a/src/vulkan/runtime/vk_android.c
++++ b/src/vulkan/runtime/vk_android.c
+@@ -216,7 +216,9 @@ vk_android_import_anb_memory(struct vk_device *device,
+ {
+    assert(anb && anb->handle && anb->handle->numFds > 0);
+ 
+-   int dma_buf_fd = anb->handle->data[0];
++   int dma_buf_fd = u_gralloc_get_dmabuf_fd(anb->handle);
++   if (dma_buf_fd < 0)
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+ 
+    /* Query image memory requirements for size and supported memory types */
+    VkMemoryRequirements mem_reqs;
+@@ -1252,13 +1254,21 @@ vk_common_GetAndroidHardwareBufferPropertiesANDROID(
+ 
+    const native_handle_t *handle = AHardwareBuffer_getNativeHandle(buffer);
+    assert(handle && handle->numFds > 0);
+-   pProperties->allocationSize = lseek(handle->data[0], 0, SEEK_END);
++   int dma_buf_fd = u_gralloc_get_dmabuf_fd(handle);
++   if (dma_buf_fd < 0)
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++
++   off_t fd_size = lseek(dma_buf_fd, 0, SEEK_END);
++   if (fd_size < 0)
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   (void)lseek(dma_buf_fd, 0, SEEK_SET);
++   pProperties->allocationSize = (VkDeviceSize)fd_size;
+ 
+    VkMemoryFdPropertiesKHR fd_props = {
+       .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR,
+    };
+    result = device->dispatch_table.GetMemoryFdPropertiesKHR(
+-      device_h, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, handle->data[0],
++      device_h, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, dma_buf_fd,
+       &fd_props);
+    if (result != VK_SUCCESS)
+       return result;
