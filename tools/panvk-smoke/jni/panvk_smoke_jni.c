@@ -241,7 +241,7 @@ Java_dev_panvkg720_smoke_MainActivity_runVulkanSmoke(JNIEnv *env, jobject thiz,
       }
    }
 
-   lb_appendf(&b, "PANVK-G720 Phase 2 Vulkan Smoke Test v0.2.1\n");
+   lb_appendf(&b, "PANVK-G720 Phase 2 Vulkan Smoke Test v0.2.2\n");
    lb_appendf(&b, "================================================================\n");
    lb_appendf(&b, "  1. DLOPEN & ANDROID VULKAN HAL (HMI)\n");
    lb_appendf(&b, "================================================================\n");

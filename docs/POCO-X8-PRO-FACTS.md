@@ -21,7 +21,7 @@
 | Verificação | Contexto `untrusted_app` (APK) |
 | :--- | :--- |
 | `open("/dev/mali0", O_RDWR)` | **OK** (`fd=159`) |
-| `KBASE_IOCTL_VERSION_CHECK_CSF` (nr 52) | **OK** (kernel aceitou `1.0` e também layouts UAPI `>= 1.25`) |
+| `KBASE_IOCTL_VERSION_CHECK_CSF` (nr 52) | **OK** (negociado **CSF uAPI `1.30`** com `{1, 0x7fff}`) |
 | `KBASE_IOCTL_SET_FLAGS` (`0`) | **OK** |
 | Tracking Page `mmap` (`3ULL << 12`) | **OK** (`0x7624120000`) |
 | `KBASE_IOCTL_MEM_EXEC_INIT` (64 MiB) | **OK** |
@@ -47,21 +47,22 @@
 | `RAW_COHERENCY_MODE` | `0x0` | `COHERENCY_COHERENCY=0x301`, `COHERENCY_GROUP_0=0x550055` |
 | `RAW_GPU_FEATURES` | `0x0000000f` | Inclui bit `RAY_INTERSECTION` (`bit 2 = 1`) |
 | `GPU_FREQ_KHZ_MAX` | `1508000` kHz | 1.508 GHz |
-| `GPU_AVAILABLE_MEMORY_SIZE` | `7622746112` bytes | ~7.10 GiB |
+| `GPU_AVAILABLE_MEMORY_SIZE` | `7622746112` bytes | ~7.10 GiB (Vulkan heap relatado: `5492 MiB`) |
+| `timestampPeriod` | `76.923 ns` | `cntfrq_el0 = 13 MHz` (64 bits válidos) |
 
 ## 4. Sondagem de Layouts `ioctl` CSF e Memória
 
 | `ioctl` | Resultado no POCO X8 Pro | Observação |
 | :--- | :--- | :--- |
-| `CS_GET_GLB_IFACE` (nr 51) | **OK** | `glb_version=3.6.0`, `features=0x10`, `group_num=8`, `total_stream_num=64`, `prfcnt_size=0x3a`, `instr_features=0x71` |
+| `CS_GET_GLB_IFACE` (nr 51) | **OK** | `glb_version=3.6.0`, `features=0x10`, `group_num=8`, `total_stream_num=64`, `cs_regs=128`, `scoreboards=16` (`bits [15:8]` = `0x10`, sem `+1`), `prfcnt_size=0x3a`, `instr_features=0x71` |
 | `GET_CPU_GPU_TIMEINFO` (nr 50) | **OK** | Timestamp e cycle counter disponíveis |
-| `MEM_ALLOC` (`SAME_VA`, nr 5) | **OK** | Cookie `0x41000`, `out_flags=0x380f`, `mmap()` CPU VA == GPU VA + readback OK |
+| `MEM_ALLOC` (`SAME_VA`, nr 5) | **OK** | Cookie `0x41000`, `out_flags=0x380f` (**nota crítica:** retorna `BASE_MEM_SAME_VA=0x2000` **sem** `BASE_MEM_NEED_MMAP=0x4000`; `mmap()` no cookie é obrigatório para materializar CPU/GPU VA) |
 | `MEM_ALLOC_EX` (nr 59, 64B) | **OK** | Disponível |
 | `CS_QUEUE_GROUP_CREATE` (1.25 / 112B, nr 58) | **OK** | `handle=0`, `uid=16356` |
 | `CS_QUEUE_GROUP_CREATE` (1.18 / 40B, nr 58) | **OK** | `handle=0`, `uid=16357` |
 | `CS_QUEUE_GROUP_CREATE` (1.6 / 32B, nr 42) | **OK** | `handle=0`, `uid=16358` |
 | `KCPU_QUEUE_CREATE` (nr 45) | **OK** | `id=0` — filas KCPU para fences `sync_file` disponíveis |
-| `CS_TILER_HEAP_INIT` (1.14 / 24B e 1.13 / 16B) | `ENOMEM (12)` na sonda v0.1.0 | Causa raiz identificada no kernel `mali_kbase`: a sonda v0.1.0 negociou `VERSION_CHECK_CSF = 1.0` (`< 1.9`) e não chamou `KBASE_IOCTL_MEM_JIT_INIT`, deixando `CUSTOM_VA_ZONE` sem espaço para o alocador de contexto/chunks do tiler heap. Corrigido na Fase 2 (`VERSION_CHECK_CSF` negocia a versão minor máxima real + `MEM_JIT_INIT`). |
+| `CS_TILER_HEAP_INIT` (1.14 / 24B) | **OK** na Fase 2 (com uAPI `1.30` + `MEM_JIT_INIT`) | Na sonda v0.1.0 falhava com `ENOMEM (12)` porque `VERSION_CHECK_CSF = 1.0` (`< 1.9`) sem `MEM_JIT_INIT` deixava `CUSTOM_VA_ZONE` vazio. Confirmado funcional no hardware real na Fase 2. |
 
 ## 5. Android Gralloc / AIMapper e `dma-buf` (Descoberta Crítica!)
 

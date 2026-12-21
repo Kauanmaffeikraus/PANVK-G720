@@ -5,25 +5,21 @@ Subject: [PATCH] pan/kmod: add Mali kbase CSF backend and userspace sync
  provider
 
 ---
- src/panfrost/lib/kmod/kbase_kmod.c          | 1283 +++++++++++++++++++
+ src/panfrost/lib/kmod/kbase_kmod.c          | 1302 +++++++++++++++++++++++++++
  src/panfrost/lib/kmod/kbase_kmod.h          |   63 +
- src/panfrost/lib/kmod/kbase_sync_provider.c |  605 +++++++++
- src/panfrost/lib/kmod/kbase_sync_provider.h |   20 +
+ src/panfrost/lib/kmod/kbase_sync_provider.c |  605 +++++++++++++
+ src/panfrost/lib/kmod/kbase_sync_provider.h |   20 
  src/panfrost/lib/kmod/pan_kmod.c            |   31 +
  src/panfrost/lib/kmod/pan_kmod.h            |   31 +
- src/panfrost/lib/kmod/panthor_kmod.c        |   10 +
- 7 files changed, 2043 insertions(+)
- create mode 100644 src/panfrost/lib/kmod/kbase_kmod.c
- create mode 100644 src/panfrost/lib/kmod/kbase_kmod.h
- create mode 100644 src/panfrost/lib/kmod/kbase_sync_provider.c
- create mode 100644 src/panfrost/lib/kmod/kbase_sync_provider.h
+ src/panfrost/lib/kmod/panthor_kmod.c        |   10 
+ 7 files changed, 2062 insertions(+)
 
 diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
 new file mode 100644
-index 0000000..eb5eaed
+index 0000000..199750c
 --- /dev/null
 +++ b/src/panfrost/lib/kmod/kbase_kmod.c
-@@ -0,0 +1,1283 @@
+@@ -0,0 +1,1302 @@
 +/*
 + * Copyright © 2026 PANVK-G720 Contributors
 + * SPDX-License-Identifier: MIT
@@ -396,6 +392,7 @@ index 0000000..eb5eaed
 +      (group_num && total_streams >= group_num) ? (total_streams / group_num) : 8;
 +   uint32_t cs_reg_count = 96;
 +   uint32_t sb_count = 8;
++   uint32_t raw_sfeat = 0;
 +
 +   if (group_num > 0 && total_streams > 0) {
 +      struct basep_cs_group_control *groups =
@@ -415,10 +412,16 @@ index 0000000..eb5eaed
 +         if (kbase_ioctl(fd, KBASE_IOCTL_CS_GET_GLB_IFACE, &glb2) == 0) {
 +            if (groups[0].stream_num > 0)
 +               cs_slot_count = groups[0].stream_num;
-+            uint32_t sfeat = streams[0].features;
-+            if (sfeat) {
-+               cs_reg_count = (sfeat & 0xffu) + 1u;
-+               sb_count = ((sfeat >> 8) & 0xfu) + 1u;
++            raw_sfeat = streams[0].features;
++            if (raw_sfeat) {
++               /* Matches mainline panthor CS_FEATURES_WORK_REGS / SCOREBOARDS:
++                * bits [7:0]  = work register count - 1
++                * bits [15:8] = scoreboard slot count (exact, e.g. 8 or 16)
++                */
++               cs_reg_count = (raw_sfeat & 0xffu) + 1u;
++               uint32_t raw_sb = (raw_sfeat >> 8) & 0xffu;
++               if (raw_sb >= 8 && raw_sb <= 16)
++                  sb_count = raw_sb;
 +            }
 +         }
 +      }
@@ -433,6 +436,9 @@ index 0000000..eb5eaed
 +      .scoreboard_slot_count = sb_count,
 +      .unpreserved_cs_reg_count = 4,
 +   };
++
++   mesa_logi("kbase: csif sfeat=0x%x cs_slots=%u cs_regs=%u sb=%u",
++             raw_sfeat, cs_slot_count, cs_reg_count, sb_count);
 +
 +   return 0;
 +}
@@ -648,14 +654,15 @@ index 0000000..eb5eaed
 +   void *cpu_addr = NULL;
 +   bool is_same_va = false;
 +
-+   if (req.out.flags & BASE_MEM_NEED_MMAP) {
++   if (req.out.flags & (BASE_MEM_SAME_VA | BASE_MEM_NEED_MMAP)) {
 +      int prot = no_mmap ? PROT_NONE : (PROT_READ | PROT_WRITE);
 +      cpu_addr = mmap(NULL, (size_t)aligned_size, prot, MAP_SHARED, dev->fd,
 +                      (off_t)req.out.gpu_va);
 +      if (cpu_addr == MAP_FAILED) {
 +         mesa_loge("kbase: SAME_VA mmap(size=%" PRIu64 ", cookie=0x%" PRIx64
-+                   ") failed: %s",
-+                   aligned_size, (uint64_t)req.out.gpu_va, strerror(errno));
++                   ", flags=0x%" PRIx64 ") failed: %s",
++                   aligned_size, (uint64_t)req.out.gpu_va,
++                   (uint64_t)req.out.flags, strerror(errno));
 +         struct kbase_ioctl_mem_free free_req = {.gpu_addr = req.out.gpu_va};
 +         (void)kbase_ioctl(dev->fd, KBASE_IOCTL_MEM_FREE, &free_req);
 +         return NULL;
@@ -752,7 +759,7 @@ index 0000000..eb5eaed
 +   void *cpu_addr = NULL;
 +   bool is_same_va = false;
 +
-+   if (imp.out.flags & BASE_MEM_NEED_MMAP) {
++   if (imp.out.flags & (BASE_MEM_SAME_VA | BASE_MEM_NEED_MMAP)) {
 +      int prot = cpu_accessible ? (PROT_READ | PROT_WRITE) : PROT_NONE;
 +      cpu_addr = mmap(NULL, (size_t)size, prot, MAP_SHARED, dev->fd,
 +                      (off_t)imp.out.gpu_va);
@@ -1026,14 +1033,22 @@ index 0000000..eb5eaed
 +      },
 +   };
 +
-+   if (kbase_ioctl(kbase_dev->base.fd, KBASE_IOCTL_MEM_ALIAS, &req) != 0)
++   if (kbase_ioctl(kbase_dev->base.fd, KBASE_IOCTL_MEM_ALIAS, &req) != 0) {
++      mesa_loge("kbase: KBASE_IOCTL_MEM_ALIAS(src_va=0x%" PRIx64
++                ", nr_pages=%" PRIu64 ", nents=%u) failed: %s",
++                kbase_bo->gpu_va, nr_pages, repeat_count, strerror(errno));
 +      return -1;
++   }
 +
 +   uint64_t total_size = req.out.va_pages * page_size;
-+   if (req.out.flags & BASE_MEM_NEED_MMAP) {
++   if (req.out.flags & (BASE_MEM_SAME_VA | BASE_MEM_NEED_MMAP)) {
 +      void *ptr = mmap(NULL, (size_t)total_size, PROT_NONE, MAP_SHARED,
 +                       kbase_dev->base.fd, (off_t)req.out.gpu_va);
 +      if (ptr == MAP_FAILED) {
++         mesa_loge("kbase: MEM_ALIAS mmap(size=%" PRIu64 ", cookie=0x%" PRIx64
++                   ", flags=0x%" PRIx64 ") failed: %s",
++                   total_size, (uint64_t)req.out.gpu_va,
++                   (uint64_t)req.out.flags, strerror(errno));
 +         struct kbase_ioctl_mem_free free_req = {.gpu_addr = req.out.gpu_va};
 +         (void)kbase_ioctl(kbase_dev->base.fd, KBASE_IOCTL_MEM_FREE, &free_req);
 +         return -1;
@@ -2170,6 +2185,3 @@ index 4011b55..0dda89e 100644
     struct panthor_kmod_dev *panthor_dev =
        container_of(dev, struct panthor_kmod_dev, base);
  
--- 
-2.56.1
-
