@@ -1,0 +1,124 @@
+From 767efd0c10994b0ab5d9afebd25a8b2cc9ccac8d Mon Sep 17 00:00:00 2001
+From: Kauan Maffei Kraus <82010698+Kauanmaffeikraus@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 06:51:24 +0000
+Subject: [PATCH] local-step5-4: enqueue KCPU CQS_WAIT_OPERATION and
+ FENCE_SIGNAL separately
+
+---
+ src/panfrost/lib/kmod/kbase_kmod.c | 83 +++++++++++++++++++++---------
+ 1 file changed, 58 insertions(+), 25 deletions(-)
+
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index 5604a61..766f7eb 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -1773,6 +1773,20 @@ kbase_kmod_kcpu_queue_enqueue(struct pan_kmod_dev *dev, uint8_t id,
+    return kbase_ioctl(dev->fd, KBASE_IOCTL_KCPU_QUEUE_ENQUEUE, &req);
+ }
+ 
++static int
++kbase_kcpu_enqueue_single_retry(struct pan_kmod_dev *dev, uint8_t id,
++                                const struct base_kcpu_command *cmd)
++{
++   for (unsigned attempt = 0; attempt < 32; attempt++) {
++      int ret = kbase_kmod_kcpu_queue_enqueue(dev, id, cmd, 1);
++      if (ret == 0 || errno != EBUSY)
++         return ret;
++      usleep(100);
++   }
++   errno = EBUSY;
++   return -1;
++}
++
+ int
+ kbase_kmod_kcpu_export_cqs_fence(struct pan_kmod_dev *dev, uint8_t id,
+                                  const uint64_t *addrs, const uint64_t *gt_vals,
+@@ -1785,13 +1799,37 @@ kbase_kmod_kcpu_export_cqs_fence(struct pan_kmod_dev *dev, uint8_t id,
+    }
+ 
+    struct base_cqs_wait_operation_info objs[8];
++   memset(objs, 0, sizeof(objs));
+    for (uint32_t i = 0; i < nr_objs; i++) {
+-      objs[i] = (struct base_cqs_wait_operation_info){
+-         .addr = addrs[i],
+-         .val = gt_vals[i],
+-         .operation = BASEP_CQS_WAIT_OPERATION_GT,
+-         .data_type = BASEP_CQS_DATA_TYPE_U64,
+-      };
++      objs[i].addr = addrs[i];
++      objs[i].val = gt_vals[i];
++      objs[i].operation = BASEP_CQS_WAIT_OPERATION_GT;
++      objs[i].data_type = BASEP_CQS_DATA_TYPE_U64;
++   }
++
++   /* Upstream mali_kbase enforces (enq->nr_commands == 1) in
++    * kbase_csf_kcpu_queue_enqueue() and returns -EINVAL for batched calls.
++    * Enqueue CQS_WAIT_OPERATION and FENCE_SIGNAL as two back-to-back single-
++    * command ioctls while the caller holds kcpu_lock.
++    */
++   struct base_kcpu_command cmd_wait;
++   memset(&cmd_wait, 0, sizeof(cmd_wait));
++   cmd_wait.type = BASE_KCPU_COMMAND_TYPE_CQS_WAIT_OPERATION;
++   cmd_wait.info.cqs_wait_operation.objs = (uint64_t)(uintptr_t)objs;
++   cmd_wait.info.cqs_wait_operation.nr_objs = nr_objs;
++   cmd_wait.info.cqs_wait_operation.inherit_err_flags = 0;
++
++   if (kbase_kcpu_enqueue_single_retry(dev, id, &cmd_wait) != 0) {
++      int saved_errno = errno;
++      static bool logged_wait_err = false;
++      if (!logged_wait_err) {
++         logged_wait_err = true;
++         mesa_logw("kbase: KCPU CQS_WAIT_OPERATION enqueue failed: %s "
++                   "(id=%u nr=%u addr0=0x%" PRIx64 ")",
++                   strerror(saved_errno), id, nr_objs, addrs[0]);
++      }
++      errno = saved_errno;
++      return -1;
+    }
+ 
+    struct base_fence bf = {
+@@ -1801,27 +1839,22 @@ kbase_kmod_kcpu_export_cqs_fence(struct pan_kmod_dev *dev, uint8_t id,
+       },
+    };
+ 
+-   struct base_kcpu_command cmds[2] = {
+-      [0] = {
+-         .type = BASE_KCPU_COMMAND_TYPE_CQS_WAIT_OPERATION,
+-         .info.cqs_wait_operation = {
+-            .objs = (uint64_t)(uintptr_t)objs,
+-            .nr_objs = nr_objs,
+-            .inherit_err_flags = 0,
+-         },
+-      },
+-      [1] = {
+-         .type = BASE_KCPU_COMMAND_TYPE_FENCE_SIGNAL,
+-         .info.fence = {
+-            .fence = (uint64_t)(uintptr_t)&bf,
+-         },
+-      },
+-   };
+-
+-   int ret = kbase_kmod_kcpu_queue_enqueue(dev, id, cmds, 2);
+-   if (ret != 0) {
++   struct base_kcpu_command cmd_sig;
++   memset(&cmd_sig, 0, sizeof(cmd_sig));
++   cmd_sig.type = BASE_KCPU_COMMAND_TYPE_FENCE_SIGNAL;
++   cmd_sig.info.fence.fence = (uint64_t)(uintptr_t)&bf;
++
++   if (kbase_kcpu_enqueue_single_retry(dev, id, &cmd_sig) != 0) {
++      int saved_errno = errno;
++      static bool logged_sig_err = false;
++      if (!logged_sig_err) {
++         logged_sig_err = true;
++         mesa_logw("kbase: KCPU FENCE_SIGNAL enqueue failed: %s (id=%u)",
++                   strerror(saved_errno), id);
++      }
+       if (bf.basep.fd >= 0)
+          close(bf.basep.fd);
++      errno = saved_errno;
+       return -1;
+    }
+ 
+-- 
+2.56.1
+

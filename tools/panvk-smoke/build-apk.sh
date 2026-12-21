@@ -115,7 +115,7 @@ if [[ ! -f "${KEYSTORE}" ]]; then
     -dname "CN=PANVK-G720 Debug, OU=Dev, O=PANVK-G720, C=BR" >/dev/null 2>&1
 fi
 
-APK_PATH="${OUT_DIR}/panvk-g720-smoke-v0.5.0-phase5.apk"
+APK_PATH="${OUT_DIR}/panvk-g720-smoke-v0.5.1-phase5.apk"
 "${APKSIGNER}" sign \
   --ks "${KEYSTORE}" \
   --ks-pass pass:android \

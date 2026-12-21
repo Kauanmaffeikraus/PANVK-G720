@@ -1307,12 +1307,22 @@ test_emulator_hw_features(const struct smoke_phase5_env *env)
       .colorAttachmentCount = 1,
       .pColorAttachments = &ref,
    };
+   VkSubpassDependency dep_out = {
+      .srcSubpass = 0,
+      .dstSubpass = VK_SUBPASS_EXTERNAL,
+      .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT,
+      .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+      .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+   };
    VkRenderPassCreateInfo rp_ci = {
       .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
       .attachmentCount = 1,
       .pAttachments = &att,
       .subpassCount = 1,
       .pSubpasses = &subp,
+      .dependencyCount = 1,
+      .pDependencies = &dep_out,
    };
    VkRenderPass rp = VK_NULL_HANDLE;
    p_vkCreateRenderPass(env->device, &rp_ci, NULL, &rp);

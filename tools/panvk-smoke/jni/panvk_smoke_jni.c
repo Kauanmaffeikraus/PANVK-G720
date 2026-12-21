@@ -292,7 +292,7 @@ Java_dev_panvkg720_smoke_MainActivity_runVulkanSmoke(JNIEnv *env, jobject thiz,
       }
    }
 
-   lb_appendf(&b, "PANVK-G720 Phase 5 Emulator Readiness Test v0.5.0\n");
+   lb_appendf(&b, "PANVK-G720 Phase 5 Emulator Readiness Test v0.5.1\n");
    lb_appendf(&b, "================================================================\n");
    lb_appendf(&b, "  1. DLOPEN & ANDROID VULKAN HAL (HMI)\n");
    lb_appendf(&b, "================================================================\n");
