@@ -292,7 +292,7 @@ Java_dev_panvkg720_smoke_MainActivity_runVulkanSmoke(JNIEnv *env, jobject thiz,
       }
    }
 
-   lb_appendf(&b, "PANVK-G720 Phase 6 Emulator Display Test v0.5.2\n");
+   lb_appendf(&b, "PANVK-G720 Phase 6 Emulator Display Test v0.5.3\n");
    lb_appendf(&b, "================================================================\n");
    lb_appendf(&b, "  1. DLOPEN & ANDROID VULKAN HAL (HMI)\n");
    lb_appendf(&b, "================================================================\n");
@@ -535,6 +535,40 @@ Java_dev_panvkg720_smoke_MainActivity_runVulkanSmoke(JNIEnv *env, jobject thiz,
       lb_appendf(&b, "         queueFamily[%u]: flags=0x%x count=%u tsBits=%u\n",
                  i, qfs[i].queueFlags, qfs[i].queueCount,
                  qfs[i].timestampValidBits);
+   }
+
+   PFN_vkGetPhysicalDeviceImageFormatProperties2 p_vkGetPDIFP2 =
+      (PFN_vkGetPhysicalDeviceImageFormatProperties2)get_inst_proc(
+         instance, "vkGetPhysicalDeviceImageFormatProperties2");
+   if (p_vkGetPDIFP2) {
+      VkPhysicalDeviceExternalImageFormatInfo ext_ifi = {
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+         .handleType =
+            VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID,
+      };
+      VkPhysicalDeviceImageFormatInfo2 ifi2 = {
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+         .pNext = &ext_ifi,
+         .format = VK_FORMAT_R8G8B8A8_UNORM,
+         .type = VK_IMAGE_TYPE_2D,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+      };
+      VkAndroidHardwareBufferUsageANDROID ahb_u = {
+         .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_USAGE_ANDROID,
+      };
+      VkExternalImageFormatProperties ext_ifp = {
+         .sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES,
+         .pNext = &ahb_u,
+      };
+      VkImageFormatProperties2 ifp2 = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
+         .pNext = &ext_ifp,
+      };
+      VkResult uvr = p_vkGetPDIFP2(pdev, &ifi2, &ifp2);
+      lb_appendf(&b, "         ahbProducerUsage=0x%" PRIx64 " (vr=%d)\n",
+                 (uint64_t)ahb_u.androidHardwareBufferUsage, uvr);
    }
 
    /* ====================================================================== */

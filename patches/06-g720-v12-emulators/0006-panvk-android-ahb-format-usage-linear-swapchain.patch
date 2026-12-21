@@ -1,0 +1,194 @@
+From c2caba6044b5c0f1c9c64c08fd724e53564a367a Mon Sep 17 00:00:00 2001
+From: Kauan Maffei Kraus <82010698+Kauanmaffeikraus@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 15:25:30 +0000
+Subject: [PATCH] panvk/android: adjust AHB image format usage for Android
+ 14-17 linear swapchains
+
+Android 14-17 libvulkan.so (swapchain.cpp::getProducerUsage) queries
+VkAndroidHardwareBufferUsageANDROID through
+vkGetPhysicalDeviceImageFormatProperties2 instead of calling
+vkGetSwapchainGrallocUsage2ANDROID.
+
+Hook panvk_android_adjust_ahb_usage() into
+panvk_GetPhysicalDeviceImageFormatProperties2() on stock mali_kbase
+(unless PANVK_WSI_AFBC=1) so Android 14-17 Vulkan swapchains actually
+receive public CPU_READ_RARELY (falling back to CPU_WRITE_RARELY) and
+allocate clean linear buffers for vendor HWC/OVL scanout while keeping
+all internal render targets AFBC-compressed.
+---
+ src/panfrost/vulkan/panvk_android.c         | 80 ++++++++++++++++++++-
+ src/panfrost/vulkan/panvk_android.h         | 13 ++++
+ src/panfrost/vulkan/panvk_physical_device.c |  4 ++
+ 3 files changed, 94 insertions(+), 3 deletions(-)
+
+diff --git a/src/panfrost/vulkan/panvk_android.c b/src/panfrost/vulkan/panvk_android.c
+index 6220a9c..7b7e5e2 100644
+--- a/src/panfrost/vulkan/panvk_android.c
++++ b/src/panfrost/vulkan/panvk_android.c
+@@ -8,6 +8,7 @@
+ #include "panvk_device.h"
+ #include "panvk_entrypoints.h"
+ #include "panvk_image.h"
++#include "panvk_physical_device.h"
+ 
+ #include <hardware/gralloc.h>
+ #include <hardware/gralloc1.h>
+@@ -21,6 +22,7 @@
+ #include "vk_android.h"
+ #include "vk_common_entrypoints.h"
+ #include "vk_device_memory.h"
++#include "vk_format.h"
+ #include "vk_util.h"
+ #include "util/log.h"
+ #include "util/u_gralloc/u_gralloc.h"
+@@ -133,9 +135,17 @@ panvk_android_anb_init(struct panvk_device *dev,
+    if (result != VK_SUCCESS)
+       return result;
+ 
+-   static bool anb_logged = false;
+-   if (!anb_logged) {
+-      anb_logged = true;
++   static unsigned anb_log_count = 0;
++   static uint32_t last_w = 0, last_h = 0;
++   static uint64_t last_mod = ~0ull;
++   if (anb_log_count < 4 &&
++       (create_info->extent.width != last_w ||
++        create_info->extent.height != last_h ||
++        (uint64_t)mod_info.drmFormatModifier != last_mod)) {
++      anb_log_count++;
++      last_w = create_info->extent.width;
++      last_h = create_info->extent.height;
++      last_mod = (uint64_t)mod_info.drmFormatModifier;
+       mesa_logi("panvk: ANB swapchain %ux%u fmt=%d mod=0x%" PRIx64
+                 " pitch=%" PRIu64 " size=%" PRIu64,
+                 create_info->extent.width, create_info->extent.height,
+@@ -426,6 +436,70 @@ panvk_wsi_afbc_enabled(void)
+    return env && env[0] == '1' && env[1] == '\0';
+ }
+ 
++void
++panvk_android_adjust_ahb_usage(struct panvk_physical_device *pdev,
++                               const VkPhysicalDeviceImageFormatInfo2 *info,
++                               VkImageFormatProperties2 *props)
++{
++   /* Android 14-17 libvulkan.so (swapchain.cpp::getProducerUsage) queries
++    * VkAndroidHardwareBufferUsageANDROID via
++    * vkGetPhysicalDeviceImageFormatProperties2 instead of calling
++    * vkGetSwapchainGrallocUsage2ANDROID. Add public CPU_READ_RARELY (falling
++    * back to CPU_WRITE_RARELY) on stock mali_kbase unless PANVK_WSI_AFBC=1 is
++    * explicitly set, so vendor gralloc allocates clean linear swapchain buffers
++    * for HWC/OVL scanout while keeping internal render targets AFBC-compressed.
++    */
++   if (!pan_kmod_dev_is_kbase(pdev->kmod.dev) || panvk_wsi_afbc_enabled())
++      return;
++
++   if ((info->flags & VK_IMAGE_CREATE_PROTECTED_BIT) ||
++       vk_format_is_depth_or_stencil(info->format))
++      return;
++
++   VkAndroidHardwareBufferUsageANDROID *ahb_usage_props =
++      vk_find_struct(props->pNext, ANDROID_HARDWARE_BUFFER_USAGE_ANDROID);
++   if (!ahb_usage_props)
++      return;
++
++   uint64_t usage = ahb_usage_props->androidHardwareBufferUsage;
++   if (usage & (AHARDWAREBUFFER_USAGE_CPU_READ_MASK |
++                AHARDWAREBUFFER_USAGE_CPU_WRITE_MASK |
++                AHARDWAREBUFFER_USAGE_PROTECTED_CONTENT))
++      return;
++
++   uint32_t ahb_fmt = vk_image_format_to_ahb_format(info->format);
++   if (!ahb_fmt)
++      return;
++
++   static const uint64_t linear_bits[] = {
++      AHARDWAREBUFFER_USAGE_CPU_READ_RARELY,
++      AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY,
++   };
++   for (unsigned i = 0; i < ARRAY_SIZE(linear_bits); i++) {
++      uint64_t cand = usage | linear_bits[i];
++#if ANDROID_API_LEVEL >= 29
++      AHardwareBuffer_Desc desc = {
++         .width = 16,
++         .height = 16,
++         .layers = 1,
++         .format = ahb_fmt,
++         .usage = cand | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY,
++      };
++      if (!AHardwareBuffer_isSupported(&desc))
++         continue;
++#endif
++      ahb_usage_props->androidHardwareBufferUsage = cand;
++      static bool logged = false;
++      if (!logged) {
++         logged = true;
++         mesa_logi("panvk: AHB usage fmt=%d 0x%" PRIx64 " -> 0x%" PRIx64
++                   " (linear swapchain)",
++                   (int)info->format, usage, cand);
++      }
++      return;
++   }
++}
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ panvk_GetSwapchainGrallocUsageANDROID(VkDevice _device, VkFormat format,
+                                       VkImageUsageFlags imageUsage,
+diff --git a/src/panfrost/vulkan/panvk_android.h b/src/panfrost/vulkan/panvk_android.h
+index c7edc1a..bd0fc50 100644
+--- a/src/panfrost/vulkan/panvk_android.h
++++ b/src/panfrost/vulkan/panvk_android.h
+@@ -12,9 +12,15 @@
+ #include "vulkan/vulkan.h"
+ 
+ struct panvk_device;
++struct panvk_physical_device;
+ 
+ #ifdef VK_USE_PLATFORM_ANDROID_KHR
+ 
++void panvk_android_adjust_ahb_usage(
++   struct panvk_physical_device *pdev,
++   const VkPhysicalDeviceImageFormatInfo2 *info,
++   VkImageFormatProperties2 *props);
++
+ bool panvk_android_is_gralloc_image(const VkImageCreateInfo *pCreateInfo);
+ 
+ VkResult panvk_android_create_gralloc_image(
+@@ -33,6 +39,13 @@ VkResult panvk_android_allocate_ahb_memory(
+ 
+ #else /* VK_USE_PLATFORM_ANDROID_KHR */
+ 
++static inline void
++panvk_android_adjust_ahb_usage(struct panvk_physical_device *pdev,
++                               const VkPhysicalDeviceImageFormatInfo2 *info,
++                               VkImageFormatProperties2 *props)
++{
++}
++
+ static inline bool
+ panvk_android_is_gralloc_image(const VkImageCreateInfo *pCreateInfo)
+ {
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index d50fe0c..8528529 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -27,6 +27,7 @@
+ #include "vk_physical_device.h"
+ #include "vk_util.h"
+ 
++#include "panvk_android.h"
+ #include "panvk_bc.h"
+ #include "panvk_device.h"
+ #include "panvk_entrypoints.h"
+@@ -1761,6 +1762,9 @@ panvk_GetPhysicalDeviceImageFormatProperties2(
+           VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID) {
+          result = vk_android_get_ahb_image_properties(physicalDevice, base_info,
+                                                       base_props);
++         if (result == VK_SUCCESS)
++            panvk_android_adjust_ahb_usage(physical_device, base_info,
++                                           base_props);
+       } else {
+          result = panvk_get_external_image_format_properties(
+             physical_device, base_info, external_info->handleType,
+-- 
+2.56.1
+
