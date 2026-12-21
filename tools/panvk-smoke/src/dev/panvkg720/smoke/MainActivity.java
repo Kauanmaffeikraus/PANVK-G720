@@ -26,7 +26,7 @@ public class MainActivity extends Activity {
         System.loadLibrary("panvk_smoke_jni");
     }
 
-    private native String runVulkanSmoke(String nativeLibDir);
+    private native String runVulkanSmoke(String nativeLibDir, String sourceDir, String javaLoadStatus);
 
     private TextView outputView;
     private String lastReport = "";
@@ -119,11 +119,19 @@ public class MainActivity extends Activity {
 
     private void executeSmoke() {
         final String libDir = getApplicationInfo().nativeLibraryDir;
+        final String sourceDir = getApplicationInfo().sourceDir;
         outputView.setText("Executando smoke test PanVK kbase (Fase 2)...\n");
         new Thread(() -> {
+            String javaLoadStatus;
+            try {
+                System.loadLibrary("vulkan_panfrost");
+                javaLoadStatus = "OK";
+            } catch (Throwable t) {
+                javaLoadStatus = t.toString();
+            }
             String report;
             try {
-                report = runVulkanSmoke(libDir);
+                report = runVulkanSmoke(libDir, sourceDir, javaLoadStatus);
             } catch (Throwable t) {
                 report = "Smoke test crashed with exception: " + t.toString();
             }

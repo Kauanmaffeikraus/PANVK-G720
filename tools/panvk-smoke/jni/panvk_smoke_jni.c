@@ -7,6 +7,8 @@
  * an unprivileged untrusted_app process — no root and no system loader needed.
  */
 
+#define _GNU_SOURCE
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <inttypes.h>
@@ -17,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #define VK_NO_PROTOTYPES
@@ -135,15 +138,15 @@ lb_appendf(struct log_buf *b, const char *fmt, ...)
 static void
 append_mesa_logcat(struct log_buf *b)
 {
-   char cmd[128];
-   snprintf(cmd, sizeof(cmd), "logcat -d --pid=%d -v brief MESA:V *:S 2>&1",
+   char cmd[160];
+   snprintf(cmd, sizeof(cmd), "logcat -d --pid=%d -v brief MESA:V *:E 2>&1",
             (int)getpid());
    FILE *fp = popen(cmd, "r");
    if (!fp)
       return;
 
    lb_appendf(b, "\n================================================================\n");
-   lb_appendf(b, "  MESA / KBASE LOGCAT (pid=%d)\n", (int)getpid());
+   lb_appendf(b, "  MESA / ERROR LOGCAT (pid=%d)\n", (int)getpid());
    lb_appendf(b, "================================================================\n");
 
    char line[512];
@@ -153,7 +156,7 @@ append_mesa_logcat(struct log_buf *b)
       count++;
    }
    if (count == 0)
-      lb_appendf(b, "  (nenhuma linha MESA capturada)\n");
+      lb_appendf(b, "  (nenhuma linha capturada)\n");
 
    pclose(fp);
 }
@@ -164,9 +167,26 @@ append_mesa_logcat(struct log_buf *b)
 #define LOAD_DEV(fn) \
    PFN_##fn p_##fn = (PFN_##fn)p_vkGetDeviceProcAddr(device, #fn)
 
+static void *
+try_dlopen(struct log_buf *b, const char *label, const char *path, int flags)
+{
+   dlerror();
+   void *h = dlopen(path, flags);
+   if (h) {
+      lb_appendf(b, "  [PASS] %s (%s) = OK (%p)\n", label, path, h);
+   } else {
+      const char *err = dlerror();
+      lb_appendf(b, "  [info] %s (%s): %s\n", label, path,
+                 err ? err : "unknown error");
+   }
+   return h;
+}
+
 JNIEXPORT jstring JNICALL
 Java_dev_panvkg720_smoke_MainActivity_runVulkanSmoke(JNIEnv *env, jobject thiz,
-                                                     jstring j_lib_dir)
+                                                     jstring j_lib_dir,
+                                                     jstring j_source_dir,
+                                                     jstring j_java_load_status)
 {
    (void)thiz;
    struct log_buf b = {0};
@@ -175,24 +195,130 @@ Java_dev_panvkg720_smoke_MainActivity_runVulkanSmoke(JNIEnv *env, jobject thiz,
 
    setenv("PANVK_DEBUG", "startup", 1);
 
-   const char *lib_dir = (*env)->GetStringUTFChars(env, j_lib_dir, NULL);
-   char so_path[512];
-   snprintf(so_path, sizeof(so_path), "%s/libvulkan_panfrost.so", lib_dir);
-   (*env)->ReleaseStringUTFChars(env, j_lib_dir, lib_dir);
+   const char *lib_dir_raw =
+      j_lib_dir ? (*env)->GetStringUTFChars(env, j_lib_dir, NULL) : NULL;
+   const char *src_dir_raw =
+      j_source_dir ? (*env)->GetStringUTFChars(env, j_source_dir, NULL) : NULL;
+   const char *java_status_raw =
+      j_java_load_status
+         ? (*env)->GetStringUTFChars(env, j_java_load_status, NULL)
+         : NULL;
 
-   lb_appendf(&b, "PANVK-G720 Phase 2 Vulkan Smoke Test v0.2.0\n");
+   char lib_dir[512] = {0};
+   char src_dir[512] = {0};
+   char java_status[512] = {0};
+   if (lib_dir_raw)
+      snprintf(lib_dir, sizeof(lib_dir), "%s", lib_dir_raw);
+   if (src_dir_raw)
+      snprintf(src_dir, sizeof(src_dir), "%s", src_dir_raw);
+   if (java_status_raw)
+      snprintf(java_status, sizeof(java_status), "%s", java_status_raw);
+
+   if (lib_dir_raw)
+      (*env)->ReleaseStringUTFChars(env, j_lib_dir, lib_dir_raw);
+   if (src_dir_raw)
+      (*env)->ReleaseStringUTFChars(env, j_source_dir, src_dir_raw);
+   if (java_status_raw)
+      (*env)->ReleaseStringUTFChars(env, j_java_load_status, java_status_raw);
+
+   char so_path[640];
+   snprintf(so_path, sizeof(so_path), "%s/libvulkan_panfrost.so", lib_dir);
+
+   char apk_so_path[640];
+   snprintf(apk_so_path, sizeof(apk_so_path),
+            "%s!/lib/arm64-v8a/libvulkan_panfrost.so", src_dir);
+
+   Dl_info self_info = {0};
+   char sibling_path[640] = {0};
+   if (dladdr((void *)Java_dev_panvkg720_smoke_MainActivity_runVulkanSmoke,
+              &self_info) &&
+       self_info.dli_fname) {
+      const char *slash = strrchr(self_info.dli_fname, '/');
+      if (slash && (size_t)(slash - self_info.dli_fname) < sizeof(sibling_path) - 32) {
+         size_t dir_len = (size_t)(slash - self_info.dli_fname);
+         snprintf(sibling_path, sizeof(sibling_path), "%.*s/libvulkan_panfrost.so",
+                  (int)dir_len, self_info.dli_fname);
+      }
+   }
+
+   lb_appendf(&b, "PANVK-G720 Phase 2 Vulkan Smoke Test v0.2.1\n");
    lb_appendf(&b, "================================================================\n");
    lb_appendf(&b, "  1. DLOPEN & ANDROID VULKAN HAL (HMI)\n");
    lb_appendf(&b, "================================================================\n");
-   lb_appendf(&b, "  path = %s\n", so_path);
+   lb_appendf(&b, "  self_so          = %s\n",
+              self_info.dli_fname ? self_info.dli_fname : "(dladdr failed)");
+   lb_appendf(&b, "  nativeLibraryDir = %s\n", lib_dir);
+   lb_appendf(&b, "  sourceDir        = %s\n", src_dir);
+   lb_appendf(&b, "  Java loadLibrary = %s\n", java_status);
 
-   void *dl = dlopen(so_path, RTLD_NOW | RTLD_LOCAL);
+   struct stat st = {0};
+   if (stat(so_path, &st) == 0) {
+      lb_appendf(&b, "  stat(so_path)    = OK (size=%" PRIu64 " mode=0%o)\n",
+                 (uint64_t)st.st_size, (unsigned)(st.st_mode & 0777));
+   } else {
+      lb_appendf(&b, "  stat(so_path)    = ERR (%d: %s)\n", errno, strerror(errno));
+   }
+
+   DIR *d = opendir(lib_dir);
+   if (d) {
+      lb_appendf(&b, "  readdir(libDir)  =");
+      struct dirent *ent;
+      int n = 0;
+      while ((ent = readdir(d)) != NULL) {
+         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
+            continue;
+         lb_appendf(&b, " %s", ent->d_name);
+         n++;
+      }
+      if (n == 0)
+         lb_appendf(&b, " (empty)");
+      lb_appendf(&b, "\n");
+      closedir(d);
+   } else {
+      lb_appendf(&b, "  readdir(libDir)  = ERR (%d: %s)\n", errno, strerror(errno));
+   }
+
+   void *dl = NULL;
+   bool dl_owned = false;
+
+   if (strcmp(java_status, "OK") == 0) {
+      dl = try_dlopen(&b, "dlopen(NOLOAD, soname)", "libvulkan_panfrost.so",
+                      RTLD_NOW | RTLD_NOLOAD);
+      if (!dl && sibling_path[0])
+         dl = try_dlopen(&b, "dlopen(NOLOAD, sibling)", sibling_path,
+                         RTLD_NOW | RTLD_NOLOAD);
+      if (!dl)
+         dl = try_dlopen(&b, "dlopen(NOLOAD, libDir)", so_path,
+                         RTLD_NOW | RTLD_NOLOAD);
+   }
    if (!dl) {
-      lb_appendf(&b, "  [FAIL] dlopen failed: %s\n", dlerror());
+      dl = try_dlopen(&b, "dlopen(soname)", "libvulkan_panfrost.so",
+                      RTLD_NOW | RTLD_LOCAL);
+      if (dl)
+         dl_owned = true;
+   }
+   if (!dl && sibling_path[0] && strcmp(sibling_path, so_path) != 0) {
+      dl = try_dlopen(&b, "dlopen(sibling)", sibling_path,
+                      RTLD_NOW | RTLD_LOCAL);
+      if (dl)
+         dl_owned = true;
+   }
+   if (!dl) {
+      dl = try_dlopen(&b, "dlopen(libDir)", so_path, RTLD_NOW | RTLD_LOCAL);
+      if (dl)
+         dl_owned = true;
+   }
+   if (!dl && src_dir[0]) {
+      dl = try_dlopen(&b, "dlopen(apk!)", apk_so_path, RTLD_NOW | RTLD_LOCAL);
+      if (dl)
+         dl_owned = true;
+   }
+
+   if (!dl) {
+      lb_appendf(&b, "  [FAIL] All attempts to load libvulkan_panfrost.so failed\n");
       failed++;
       goto done;
    }
-   lb_appendf(&b, "  [PASS] dlopen(libvulkan_panfrost.so, RTLD_NOW) = OK\n");
    passed++;
 
    struct panvk_hw_module_t *hmi =
@@ -200,7 +326,8 @@ Java_dev_panvkg720_smoke_MainActivity_runVulkanSmoke(JNIEnv *env, jobject thiz,
    if (!hmi || !hmi->methods || !hmi->methods->open) {
       lb_appendf(&b, "  [FAIL] dlsym(\"HMI\") invalid\n");
       failed++;
-      dlclose(dl);
+      if (dl_owned)
+         dlclose(dl);
       goto done;
    }
    lb_appendf(&b, "  HMI name=\"%s\" author=\"%s\" id=\"%s\"\n",
@@ -213,7 +340,8 @@ Java_dev_panvkg720_smoke_MainActivity_runVulkanSmoke(JNIEnv *env, jobject thiz,
    if (hal_rc != 0 || !raw_hal_dev) {
       lb_appendf(&b, "  [FAIL] HMI->open(\"vk0\") returned %d\n", hal_rc);
       failed++;
-      dlclose(dl);
+      if (dl_owned)
+         dlclose(dl);
       goto done;
    }
    struct panvk_hwvulkan_device_t *hal =
@@ -223,7 +351,8 @@ Java_dev_panvkg720_smoke_MainActivity_runVulkanSmoke(JNIEnv *env, jobject thiz,
       lb_appendf(&b, "  [FAIL] HAL proc pointers are NULL\n");
       failed++;
       raw_hal_dev->close(raw_hal_dev);
-      dlclose(dl);
+      if (dl_owned)
+         dlclose(dl);
       goto done;
    }
    lb_appendf(&b, "  [PASS] HMI->open(\"vk0\") = OK\n");
@@ -260,7 +389,8 @@ Java_dev_panvkg720_smoke_MainActivity_runVulkanSmoke(JNIEnv *env, jobject thiz,
       lb_appendf(&b, "  [FAIL] vkCreateInstance = %d\n", vr);
       failed++;
       raw_hal_dev->close(raw_hal_dev);
-      dlclose(dl);
+      if (dl_owned)
+         dlclose(dl);
       goto done;
    }
    lb_appendf(&b, "  [PASS] vkCreateInstance = VK_SUCCESS\n");
@@ -285,7 +415,8 @@ Java_dev_panvkg720_smoke_MainActivity_runVulkanSmoke(JNIEnv *env, jobject thiz,
       failed++;
       p_vkDestroyInstance(instance, NULL);
       raw_hal_dev->close(raw_hal_dev);
-      dlclose(dl);
+      if (dl_owned)
+         dlclose(dl);
       goto done;
    }
 
@@ -385,7 +516,8 @@ Java_dev_panvkg720_smoke_MainActivity_runVulkanSmoke(JNIEnv *env, jobject thiz,
       failed++;
       p_vkDestroyInstance(instance, NULL);
       raw_hal_dev->close(raw_hal_dev);
-      dlclose(dl);
+      if (dl_owned)
+         dlclose(dl);
       goto done;
    }
    lb_appendf(&b, "  [PASS] vkCreateDevice = VK_SUCCESS (real kbase CSG + tiler heap + 2x alias!)\n");
@@ -746,8 +878,10 @@ Java_dev_panvkg720_smoke_MainActivity_runVulkanSmoke(JNIEnv *env, jobject thiz,
    p_vkDestroyDevice(device, NULL);
    p_vkDestroyInstance(instance, NULL);
    raw_hal_dev->close(raw_hal_dev);
-   dlclose(dl);
-   lb_appendf(&b, "  [PASS] vkDestroyDevice + vkDestroyInstance + HAL close + dlclose = OK\n");
+   if (dl_owned)
+      dlclose(dl);
+   lb_appendf(&b, "  [PASS] vkDestroyDevice + vkDestroyInstance + HAL close%s = OK\n",
+              dl_owned ? " + dlclose" : "");
    passed++;
 
 done:

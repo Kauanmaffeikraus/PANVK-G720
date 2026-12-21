@@ -89,10 +89,10 @@ javac --release 11 \
   --output "${STAGE}/dex" \
   "${STAGE}/classes/dev/panvkg720/smoke/"*.class
 
-# 5. Assemble APK (extractNativeLibs=true compresses .so ~4.5x while keeping 16 KB ELF PT_LOAD on disk)
+# 5. Assemble APK (extractNativeLibs=true compresses .so ~4.4x while keeping 16 KB ELF PT_LOAD on disk)
 cp -f "${STAGE}/base.apk" "${STAGE}/unsigned.apk"
 (cd "${STAGE}/dex" && zip -q -u "${STAGE}/unsigned.apk" classes.dex)
-(cd "${STAGE}" && zip -q -9 -u "${STAGE}/unsigned.apk" \
+(cd "${STAGE}" && zip -q -u "${STAGE}/unsigned.apk" \
   lib/arm64-v8a/libpanvk_smoke_jni.so \
   lib/arm64-v8a/libvulkan_panfrost.so)
 
@@ -112,7 +112,7 @@ if [[ ! -f "${KEYSTORE}" ]]; then
     -dname "CN=PANVK-G720 Debug, OU=Dev, O=PANVK-G720, C=BR" >/dev/null 2>&1
 fi
 
-APK_PATH="${OUT_DIR}/panvk-g720-smoke-v0.2.0-phase2.apk"
+APK_PATH="${OUT_DIR}/panvk-g720-smoke-v0.2.1-phase2.apk"
 "${APKSIGNER}" sign \
   --ks "${KEYSTORE}" \
   --ks-pass pass:android \
