@@ -25,6 +25,8 @@
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 
+#include "phase3_gpu_tests.h"
+
 /* Minimal Android hwvulkan HAL ABI (matching AOSP hardware/hwvulkan.h LP64). */
 struct panvk_hw_module_t;
 struct panvk_hw_device_t;
@@ -106,6 +108,39 @@ struct log_buf {
 static void
 lb_appendf(struct log_buf *b, const char *fmt, ...)
 {
+   va_list ap, ap2;
+   va_start(ap, fmt);
+   va_copy(ap2, ap);
+   int needed = vsnprintf(NULL, 0, fmt, ap);
+   va_end(ap);
+
+   if (needed <= 0) {
+      va_end(ap2);
+      return;
+   }
+
+   if (b->len + (size_t)needed + 1 > b->cap) {
+      size_t new_cap = b->cap ? b->cap * 2 : 8192;
+      while (new_cap < b->len + (size_t)needed + 1)
+         new_cap *= 2;
+      char *p = realloc(b->data, new_cap);
+      if (!p) {
+         va_end(ap2);
+         return;
+      }
+      b->data = p;
+      b->cap = new_cap;
+   }
+
+   vsnprintf(b->data + b->len, b->cap - b->len, fmt, ap2);
+   b->len += (size_t)needed;
+   va_end(ap2);
+}
+
+static void
+lb_appendf_cb(void *ctx, const char *fmt, ...)
+{
+   struct log_buf *b = (struct log_buf *)ctx;
    va_list ap, ap2;
    va_start(ap, fmt);
    va_copy(ap2, ap);
@@ -241,7 +276,7 @@ Java_dev_panvkg720_smoke_MainActivity_runVulkanSmoke(JNIEnv *env, jobject thiz,
       }
    }
 
-   lb_appendf(&b, "PANVK-G720 Phase 2 Vulkan Smoke Test v0.2.2\n");
+   lb_appendf(&b, "PANVK-G720 Phase 3 GPU Execution Test v0.3.0\n");
    lb_appendf(&b, "================================================================\n");
    lb_appendf(&b, "  1. DLOPEN & ANDROID VULKAN HAL (HMI)\n");
    lb_appendf(&b, "================================================================\n");
@@ -870,9 +905,24 @@ Java_dev_panvkg720_smoke_MainActivity_runVulkanSmoke(JNIEnv *env, jobject thiz,
       failed++;
    }
 
+   struct smoke_phase3_env p3_env = {
+      .device = device,
+      .queue = queue,
+      .get_dev_proc = p_vkGetDeviceProcAddr,
+      .mem_props = &mem_props,
+      .timestamp_period_ns = props2.properties.limits.timestampPeriod,
+      .compute_spv = kSmokeComputeSpv,
+      .compute_spv_bytes = sizeof(kSmokeComputeSpv),
+      .logf = lb_appendf_cb,
+      .log_ctx = &b,
+      .passed = &passed,
+      .failed = &failed,
+   };
+   run_phase3_gpu_suite(&p3_env);
+
    /* ====================================================================== */
    lb_appendf(&b, "\n================================================================\n");
-   lb_appendf(&b, "  7. CLEAN TEARDOWN\n");
+   lb_appendf(&b, "  11. CLEAN TEARDOWN\n");
    lb_appendf(&b, "================================================================\n");
 
    p_vkDestroyDevice(device, NULL);
@@ -886,7 +936,7 @@ Java_dev_panvkg720_smoke_MainActivity_runVulkanSmoke(JNIEnv *env, jobject thiz,
 
 done:
    lb_appendf(&b, "\n================================================================\n");
-   lb_appendf(&b, "  RESULTADO FASE 2: %d PASS / %d FAIL\n", passed, failed);
+   lb_appendf(&b, "  RESULTADO FASE 3: %d PASS / %d FAIL\n", passed, failed);
    lb_appendf(&b, "================================================================\n");
 
    append_mesa_logcat(&b);

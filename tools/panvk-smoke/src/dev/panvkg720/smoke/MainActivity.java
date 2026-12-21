@@ -45,14 +45,14 @@ public class MainActivity extends Activity {
         root.setFitsSystemWindows(true);
 
         TextView title = new TextView(this);
-        title.setText("PANVK-G720 Vulkan Smoke Test (Fase 2)");
+        title.setText("PANVK-G720 Vulkan Smoke Test (Fase 3)");
         title.setTextColor(Color.parseColor("#F1F5F9"));
         title.setTextSize(18f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         root.addView(title);
 
         TextView subtitle = new TextView(this);
-        subtitle.setText("Carrega libvulkan_panfrost.so (kbase CSF) direto em untrusted_app");
+        subtitle.setText("Execução real na GPU Mali-G720 (Compute + Triângulo + Textura/MSAA + Sync)");
         subtitle.setTextColor(Color.parseColor("#94A3B8"));
         subtitle.setTextSize(12f);
         subtitle.setPadding(0, (int) (2 * density), 0, (int) (10 * density));
@@ -95,7 +95,7 @@ public class MainActivity extends Activity {
         outputView.setTextSize(11f);
         outputView.setTextColor(Color.parseColor("#E2E8F0"));
         outputView.setTextIsSelectable(true);
-        outputView.setText("Carregando libvulkan_panfrost.so e executando smoke test Fase 2...");
+        outputView.setText("Carregando libvulkan_panfrost.so e executando suite GPU Fase 3...");
 
         hScroll.addView(outputView);
         vScroll.addView(hScroll);
@@ -120,7 +120,7 @@ public class MainActivity extends Activity {
     private void executeSmoke() {
         final String libDir = getApplicationInfo().nativeLibraryDir;
         final String sourceDir = getApplicationInfo().sourceDir;
-        outputView.setText("Executando smoke test PanVK kbase (Fase 2)...\n");
+        outputView.setText("Executando suite GPU PanVK kbase (Fase 3)...\n");
         new Thread(() -> {
             String javaLoadStatus;
             try {
@@ -148,7 +148,7 @@ public class MainActivity extends Activity {
         try {
             File dir = getExternalFilesDir(null);
             if (dir == null) dir = getFilesDir();
-            File out = new File(dir, "panvk-g720-smoke-phase2.txt");
+            File out = new File(dir, "panvk-g720-smoke-phase3.txt");
             try (FileOutputStream fos = new FileOutputStream(out)) {
                 fos.write(report.getBytes(StandardCharsets.UTF_8));
             }
@@ -165,7 +165,7 @@ public class MainActivity extends Activity {
         }
         ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
         if (cm != null) {
-            cm.setPrimaryClip(ClipData.newPlainText("PANVK-G720 Smoke Phase 2", lastReport));
+            cm.setPrimaryClip(ClipData.newPlainText("PANVK-G720 Smoke Phase 3", lastReport));
             Toast.makeText(this, "Relatório copiado! Cole no chat.", Toast.LENGTH_SHORT).show();
         }
     }
@@ -177,7 +177,7 @@ public class MainActivity extends Activity {
         }
         Intent send = new Intent(Intent.ACTION_SEND);
         send.setType("text/plain");
-        send.putExtra(Intent.EXTRA_SUBJECT, "PANVK-G720 Phase 2 Smoke Test");
+        send.putExtra(Intent.EXTRA_SUBJECT, "PANVK-G720 Phase 3 GPU Smoke Test");
         send.putExtra(Intent.EXTRA_TEXT, lastReport);
         startActivity(Intent.createChooser(send, "Compartilhar relatório do smoke test"));
     }

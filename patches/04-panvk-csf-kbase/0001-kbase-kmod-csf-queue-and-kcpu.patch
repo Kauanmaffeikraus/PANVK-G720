@@ -1,0 +1,715 @@
+diff --git a/include/drm-uapi/mali_kbase_ioctl.h b/include/drm-uapi/mali_kbase_ioctl.h
+index 24f4ef3..aee3e88 100644
+--- a/include/drm-uapi/mali_kbase_ioctl.h
++++ b/include/drm-uapi/mali_kbase_ioctl.h
+@@ -269,6 +269,17 @@ struct kbase_ioctl_mem_exec_init {
+ 
+ #define BASEP_QUEUE_NR_MMAP_USER_PAGES 3
+ 
++/* CSF CSI exception handler flags (uAPI >= 1.18). */
++#define BASE_CSF_TILER_OOM_EXCEPTION_FLAG (1u << 0)
++
++/* Offsets within the CS_USER_INPUT (page 1) and CS_USER_OUTPUT (page 2)
++ * pages returned by mmap() of KBASE_IOCTL_CS_QUEUE_BIND's mmap_handle.
++ */
++#define CS_USER_INPUT_INSERT_OFFSET       0x00u
++#define CS_USER_INPUT_EXTRACT_INIT_OFFSET 0x08u
++#define CS_USER_OUTPUT_EXTRACT_OFFSET     0x00u
++#define CS_USER_OUTPUT_ACTIVE_OFFSET      0x08u
++
+ enum base_queue_group_priority {
+ 	BASE_QUEUE_GROUP_PRIORITY_HIGH = 0,
+ 	BASE_QUEUE_GROUP_PRIORITY_MEDIUM = 1,
+@@ -480,6 +491,122 @@ enum base_kcpu_command_type {
+ 	BASE_KCPU_COMMAND_TYPE_GROUP_SUSPEND = 11,
+ };
+ 
++struct base_fence {
++	struct {
++		int fd;
++		int stream_fd;
++	} basep;
++};
++
++struct base_kcpu_command_fence_info {
++	__u64 fence;
++};
++
++struct base_cqs_wait_info {
++	__u64 addr;
++	__u32 val;
++	__u32 padding;
++};
++
++struct base_kcpu_command_cqs_wait_info {
++	__u64 objs;
++	__u32 nr_objs;
++	__u32 inherit_err_flags;
++};
++
++struct base_cqs_set {
++	__u64 addr;
++};
++
++struct base_kcpu_command_cqs_set_info {
++	__u64 objs;
++	__u32 nr_objs;
++	__u32 padding;
++};
++
++enum basep_cqs_data_type {
++	BASEP_CQS_DATA_TYPE_U32 = 0,
++	BASEP_CQS_DATA_TYPE_U64 = 1,
++};
++
++enum basep_cqs_wait_operation_op {
++	BASEP_CQS_WAIT_OPERATION_LE = 0,
++	BASEP_CQS_WAIT_OPERATION_GT = 1,
++};
++
++struct base_cqs_wait_operation_info {
++	__u64 addr;
++	__u64 val;
++	__u8 operation;
++	__u8 data_type;
++	__u8 padding[6];
++};
++
++struct base_kcpu_command_cqs_wait_operation_info {
++	__u64 objs;
++	__u32 nr_objs;
++	__u32 inherit_err_flags;
++};
++
++enum basep_cqs_set_operation_op {
++	BASEP_CQS_SET_OPERATION_ADD = 0,
++	BASEP_CQS_SET_OPERATION_SET = 1,
++};
++
++struct base_cqs_set_operation_info {
++	__u64 addr;
++	__u64 val;
++	__u8 operation;
++	__u8 data_type;
++	__u8 padding[6];
++};
++
++struct base_kcpu_command_cqs_set_operation_info {
++	__u64 objs;
++	__u32 nr_objs;
++	__u32 padding;
++};
++
++struct base_kcpu_command_import_info {
++	__u64 handle;
++};
++
++struct base_kcpu_command_jit_alloc_info {
++	__u64 info;
++	__u8 count;
++	__u8 padding[7];
++};
++
++struct base_kcpu_command_jit_free_info {
++	__u64 ids;
++	__u8 count;
++	__u8 padding[7];
++};
++
++struct base_kcpu_command_group_suspend_info {
++	__u64 buffer;
++	__u32 size;
++	__u8 group_handle;
++	__u8 padding[3];
++};
++
++struct base_kcpu_command {
++	__u8 type;
++	__u8 padding[sizeof(__u64) - sizeof(__u8)];
++	union {
++		struct base_kcpu_command_fence_info fence;
++		struct base_kcpu_command_cqs_wait_info cqs_wait;
++		struct base_kcpu_command_cqs_set_info cqs_set;
++		struct base_kcpu_command_cqs_wait_operation_info cqs_wait_operation;
++		struct base_kcpu_command_cqs_set_operation_info cqs_set_operation;
++		struct base_kcpu_command_import_info import;
++		struct base_kcpu_command_jit_alloc_info jit_alloc;
++		struct base_kcpu_command_jit_free_info jit_free;
++		struct base_kcpu_command_group_suspend_info suspend_buf_copy;
++		__u64 padding[2];
++	} info;
++};
++
+ /* =========================================================================
+  * CSF Tiler Heap, Global Interface, Timestamps & Notifications
+  * ========================================================================= */
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index 199750c..23fb4ae 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -6,6 +6,7 @@
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <poll.h>
++#include <sched.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/ioctl.h>
+@@ -1079,6 +1080,26 @@ kbase_kmod_alias_destroy(struct pan_kmod_dev *dev, uint64_t gpu_va,
+       munmap((void *)(uintptr_t)gpu_va, (size_t)size);
+ }
+ 
++static inline void
++kbase_dsb_oshst(void)
++{
++#if defined(__aarch64__)
++   __asm__ volatile("dsb oshst" ::: "memory");
++#else
++   __atomic_thread_fence(__ATOMIC_RELEASE);
++#endif
++}
++
++static inline void
++kbase_dsb_osh(void)
++{
++#if defined(__aarch64__)
++   __asm__ volatile("dsb osh" ::: "memory");
++#else
++   __atomic_thread_fence(__ATOMIC_SEQ_CST);
++#endif
++}
++
+ int
+ kbase_kmod_csf_group_create(struct pan_kmod_dev *dev, uint64_t tiler_mask,
+                             uint64_t fragment_mask, uint64_t compute_mask,
+@@ -1088,30 +1109,41 @@ kbase_kmod_csf_group_create(struct pan_kmod_dev *dev, uint64_t tiler_mask,
+                             uint32_t *out_group_uid)
+ {
+    int fd = dev->fd;
++   const uint8_t want_handlers = BASE_CSF_TILER_OOM_EXCEPTION_FLAG;
++   const uint8_t fault_report =
++      pan_kmod_driver_version_at_least(&dev->driver, 1, 35) ? 1 : 0;
+ 
+    if (pan_kmod_driver_version_at_least(&dev->driver, 1, 36)) {
+-      union kbase_ioctl_cs_queue_group_create req = {
+-         .in = {
+-            .tiler_mask = tiler_mask,
+-            .fragment_mask = fragment_mask,
+-            .compute_mask = compute_mask,
+-            .cs_min = cs_min,
+-            .priority = priority,
+-            .tiler_max = tiler_max,
+-            .fragment_max = fragment_max,
+-            .compute_max = compute_max,
+-         },
+-      };
+-      if (kbase_ioctl(fd, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE, &req) == 0) {
+-         *out_group_handle = req.out.group_handle;
+-         if (out_group_uid)
+-            *out_group_uid = req.out.group_uid;
+-         return 0;
++      for (unsigned attempt = 0; attempt < 2; attempt++) {
++         union kbase_ioctl_cs_queue_group_create req = {
++            .in = {
++               .tiler_mask = tiler_mask,
++               .fragment_mask = fragment_mask,
++               .compute_mask = compute_mask,
++               .cs_min = cs_min,
++               .priority = priority,
++               .tiler_max = tiler_max,
++               .fragment_max = fragment_max,
++               .compute_max = compute_max,
++               .csi_handlers = attempt == 0 ? want_handlers : 0,
++               .cs_fault_report_enable = attempt == 0 ? fault_report : 0,
++            },
++         };
++         if (kbase_ioctl(fd, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE, &req) == 0) {
++            *out_group_handle = req.out.group_handle;
++            if (out_group_uid)
++               *out_group_uid = req.out.group_uid;
++            mesa_logi("kbase: created CSG handle=%u uid=%u (1.36, "
++                      "csi_handlers=0x%x)",
++                      req.out.group_handle, req.out.group_uid,
++                      attempt == 0 ? want_handlers : 0);
++            return 0;
++         }
+       }
+    }
+ 
+    /* Try 1.35 / 1.25 layout (nr 58, 112B) — verified on POCO X8 Pro. */
+-   {
++   for (unsigned attempt = 0; attempt < 2; attempt++) {
+       union kbase_ioctl_cs_queue_group_create_1_35 req = {
+          .in = {
+             .tiler_mask = tiler_mask,
+@@ -1122,18 +1154,24 @@ kbase_kmod_csf_group_create(struct pan_kmod_dev *dev, uint64_t tiler_mask,
+             .tiler_max = tiler_max,
+             .fragment_max = fragment_max,
+             .compute_max = compute_max,
++            .csi_handlers = attempt == 0 ? want_handlers : 0,
++            .cs_fault_report_enable = attempt == 0 ? fault_report : 0,
+          },
+       };
+       if (kbase_ioctl(fd, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_35, &req) == 0) {
+          *out_group_handle = req.out.group_handle;
+          if (out_group_uid)
+             *out_group_uid = req.out.group_uid;
++         mesa_logi("kbase: created CSG handle=%u uid=%u (1.35, "
++                   "csi_handlers=0x%x)",
++                   req.out.group_handle, req.out.group_uid,
++                   attempt == 0 ? want_handlers : 0);
+          return 0;
+       }
+    }
+ 
+    /* Try 1.18 layout (nr 58, 40B). */
+-   {
++   for (unsigned attempt = 0; attempt < 2; attempt++) {
+       union kbase_ioctl_cs_queue_group_create_1_18 req = {
+          .in = {
+             .tiler_mask = tiler_mask,
+@@ -1144,12 +1182,17 @@ kbase_kmod_csf_group_create(struct pan_kmod_dev *dev, uint64_t tiler_mask,
+             .tiler_max = tiler_max,
+             .fragment_max = fragment_max,
+             .compute_max = compute_max,
++            .csi_handlers = attempt == 0 ? want_handlers : 0,
+          },
+       };
+       if (kbase_ioctl(fd, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18, &req) == 0) {
+          *out_group_handle = req.out.group_handle;
+          if (out_group_uid)
+             *out_group_uid = req.out.group_uid;
++         mesa_logi("kbase: created CSG handle=%u uid=%u (1.18, "
++                   "csi_handlers=0x%x)",
++                   req.out.group_handle, req.out.group_uid,
++                   attempt == 0 ? want_handlers : 0);
+          return 0;
+       }
+    }
+@@ -1172,6 +1215,8 @@ kbase_kmod_csf_group_create(struct pan_kmod_dev *dev, uint64_t tiler_mask,
+          *out_group_handle = req.out.group_handle;
+          if (out_group_uid)
+             *out_group_uid = req.out.group_uid;
++         mesa_logi("kbase: created CSG handle=%u uid=%u (1.6)",
++                   req.out.group_handle, req.out.group_uid);
+          return 0;
+       }
+    }
+@@ -1283,6 +1328,300 @@ kbase_kmod_csf_group_has_error(struct pan_kmod_dev *dev, uint8_t group_handle)
+    return has_err;
+ }
+ 
++struct kbase_csf_queue {
++   struct pan_kmod_dev *dev;
++   struct pan_kmod_bo *ringbuf_bo;
++   uint64_t *ringbuf_cpu;
++   uint64_t ringbuf_gpu_va;
++   uint32_t ringbuf_size;
++
++   void *user_io_base;
++   size_t user_io_size;
++   volatile uint32_t *doorbell;
++   volatile uint64_t *cs_insert;
++   volatile uint64_t *cs_extract_init;
++   volatile uint64_t *cs_extract;
++   volatile uint32_t *cs_active;
++
++   uint64_t insert;
++   uint8_t group_handle;
++   uint8_t csi_index;
++};
++
++struct kbase_csf_queue *
++kbase_kmod_csf_queue_create(struct pan_kmod_dev *dev, struct pan_kmod_vm *vm,
++                            uint8_t group_handle, uint8_t csi_index,
++                            uint32_t ringbuf_size, uint8_t priority)
++{
++   struct kbase_kmod_dev *kbase_dev =
++      container_of(dev, struct kbase_kmod_dev, base);
++   size_t page_size = kbase_dev->page_size;
++
++   if (ringbuf_size < page_size || !util_is_power_of_two_nonzero(ringbuf_size)) {
++      errno = EINVAL;
++      return NULL;
++   }
++
++   struct kbase_csf_queue *q = pan_kmod_dev_alloc(dev, sizeof(*q));
++   if (!q) {
++      errno = ENOMEM;
++      return NULL;
++   }
++
++   /* Allocate ringbuffer as GPU-uncached + CPU write-combine (no WB_MMAP),
++    * so writes followed by dsb oshst are immediately coherent with CSF FW.
++    */
++   struct pan_kmod_bo *bo =
++      pan_kmod_bo_alloc(dev, vm, ringbuf_size, PAN_KMOD_BO_FLAG_GPU_UNCACHED);
++   if (!bo)
++      goto err_free_q;
++
++   void *cpu = pan_kmod_bo_mmap(bo, PROT_READ | PROT_WRITE, MAP_SHARED, NULL);
++   if (cpu == MAP_FAILED)
++      goto err_put_bo;
++
++   memset(cpu, 0, ringbuf_size);
++   kbase_dsb_oshst();
++
++   uint64_t gpu_va = kbase_kmod_bo_gpu_va(bo);
++
++   struct kbase_ioctl_cs_queue_register reg = {
++      .buffer_gpu_addr = gpu_va,
++      .buffer_size = ringbuf_size,
++      .priority = priority,
++   };
++   if (kbase_ioctl(dev->fd, KBASE_IOCTL_CS_QUEUE_REGISTER, &reg) != 0) {
++      mesa_loge("kbase: CS_QUEUE_REGISTER(va=0x%" PRIx64 ", size=%u, prio=%u) "
++                "failed: %s",
++                gpu_va, ringbuf_size, priority, strerror(errno));
++      goto err_unmap_bo;
++   }
++
++   union kbase_ioctl_cs_queue_bind bind = {
++      .in = {
++         .buffer_gpu_addr = gpu_va,
++         .group_handle = group_handle,
++         .csi_index = csi_index,
++      },
++   };
++   if (kbase_ioctl(dev->fd, KBASE_IOCTL_CS_QUEUE_BIND, &bind) != 0) {
++      mesa_loge("kbase: CS_QUEUE_BIND(va=0x%" PRIx64 ", csg=%u, csi=%u) "
++                "failed: %s",
++                gpu_va, group_handle, csi_index, strerror(errno));
++      goto err_term_queue;
++   }
++
++   size_t io_size = BASEP_QUEUE_NR_MMAP_USER_PAGES * page_size;
++   void *io_base = mmap(NULL, io_size, PROT_READ | PROT_WRITE, MAP_SHARED,
++                        dev->fd, (off_t)bind.out.mmap_handle);
++   if (io_base == MAP_FAILED) {
++      mesa_loge("kbase: user_io mmap(handle=0x%" PRIx64 ", size=%zu) failed: %s",
++                (uint64_t)bind.out.mmap_handle, io_size, strerror(errno));
++      goto err_term_queue;
++   }
++
++   q->dev = dev;
++   q->ringbuf_bo = bo;
++   q->ringbuf_cpu = (uint64_t *)cpu;
++   q->ringbuf_gpu_va = gpu_va;
++   q->ringbuf_size = ringbuf_size;
++   q->user_io_base = io_base;
++   q->user_io_size = io_size;
++   q->doorbell = (volatile uint32_t *)((uint8_t *)io_base + 0 * page_size);
++   q->cs_insert = (volatile uint64_t *)((uint8_t *)io_base + 1 * page_size +
++                                        CS_USER_INPUT_INSERT_OFFSET);
++   q->cs_extract_init =
++      (volatile uint64_t *)((uint8_t *)io_base + 1 * page_size +
++                            CS_USER_INPUT_EXTRACT_INIT_OFFSET);
++   q->cs_extract = (volatile uint64_t *)((uint8_t *)io_base + 2 * page_size +
++                                         CS_USER_OUTPUT_EXTRACT_OFFSET);
++   q->cs_active = (volatile uint32_t *)((uint8_t *)io_base + 2 * page_size +
++                                        CS_USER_OUTPUT_ACTIVE_OFFSET);
++   q->insert = 0;
++   q->group_handle = group_handle;
++   q->csi_index = csi_index;
++
++   __atomic_store_n(q->cs_insert, 0, __ATOMIC_RELEASE);
++   __atomic_store_n(q->cs_extract_init, 0, __ATOMIC_RELEASE);
++   kbase_dsb_osh();
++
++   return q;
++
++err_term_queue: {
++   struct kbase_ioctl_cs_queue_terminate term = {
++      .buffer_gpu_addr = gpu_va,
++   };
++   (void)kbase_ioctl(dev->fd, KBASE_IOCTL_CS_QUEUE_TERMINATE, &term);
++}
++err_unmap_bo:
++   pan_kmod_bo_munmap(bo, cpu);
++err_put_bo:
++   pan_kmod_bo_put(bo);
++err_free_q:
++   pan_kmod_dev_free(dev, q);
++   return NULL;
++}
++
++void
++kbase_kmod_csf_queue_destroy(struct kbase_csf_queue *q)
++{
++   if (!q)
++      return;
++
++   struct pan_kmod_dev *dev = q->dev;
++
++   /* Mandatory kbase teardown order: terminate the queue FIRST so the kernel
++    * decrements no_user_free on ringbuf_bo before pan_kmod_bo_put() unmaps it.
++    */
++   struct kbase_ioctl_cs_queue_terminate term = {
++      .buffer_gpu_addr = q->ringbuf_gpu_va,
++   };
++   (void)kbase_ioctl(dev->fd, KBASE_IOCTL_CS_QUEUE_TERMINATE, &term);
++
++   if (q->user_io_base)
++      munmap(q->user_io_base, q->user_io_size);
++
++   if (q->ringbuf_cpu)
++      pan_kmod_bo_munmap(q->ringbuf_bo, q->ringbuf_cpu);
++
++   pan_kmod_bo_put(q->ringbuf_bo);
++   pan_kmod_dev_free(dev, q);
++}
++
++int
++kbase_kmod_csf_queue_push(struct kbase_csf_queue *q, const uint64_t *instrs,
++                          uint32_t instr_count)
++{
++   if (!instr_count)
++      return 0;
++
++   /* Pad to 64-byte cacheline multiple (8 x 8-byte CSF instructions) with NOPs. */
++   uint32_t aligned_count = align(instr_count, 8);
++   uint64_t bytes = (uint64_t)aligned_count * sizeof(uint64_t);
++
++   if (bytes > q->ringbuf_size) {
++      errno = ENOSPC;
++      return -1;
++   }
++
++   int64_t deadline = os_time_get_nano() + 5000000000ll;
++   unsigned spins = 0;
++
++   for (;;) {
++      uint64_t extract = __atomic_load_n(q->cs_extract, __ATOMIC_ACQUIRE);
++      uint64_t used = q->insert - extract;
++      if (used + bytes <= q->ringbuf_size)
++         break;
++
++      if (kbase_kmod_csf_group_has_error(q->dev, q->group_handle)) {
++         errno = EIO;
++         return -1;
++      }
++
++      if (os_time_get_nano() >= deadline) {
++         mesa_loge("kbase: CSF ringbuffer full timeout (csg=%u csi=%u "
++                   "insert=%" PRIu64 " extract=%" PRIu64 " need=%" PRIu64 ")",
++                   q->group_handle, q->csi_index, q->insert, extract, bytes);
++         errno = ETIMEDOUT;
++         return -1;
++      }
++
++      if (++spins < 256)
++         sched_yield();
++      else
++         usleep(100);
++   }
++
++   uint32_t mask = (q->ringbuf_size / sizeof(uint64_t)) - 1;
++   uint32_t idx = (uint32_t)((q->insert / sizeof(uint64_t)) & mask);
++
++   for (uint32_t i = 0; i < instr_count; i++)
++      q->ringbuf_cpu[(idx + i) & mask] = instrs[i];
++   for (uint32_t i = instr_count; i < aligned_count; i++)
++      q->ringbuf_cpu[(idx + i) & mask] = 0;
++
++   kbase_dsb_oshst();
++   q->insert += bytes;
++   return 0;
++}
++
++int
++kbase_kmod_csf_queue_kick(struct kbase_csf_queue *q)
++{
++   __atomic_store_n(q->cs_insert, q->insert, __ATOMIC_RELEASE);
++   kbase_dsb_osh();
++
++   uint32_t active_before = __atomic_load_n(q->cs_active, __ATOMIC_ACQUIRE);
++   if (active_before & 1u) {
++      __atomic_store_n(q->doorbell, 1u, __ATOMIC_RELEASE);
++      kbase_dsb_osh();
++      uint32_t active_after = __atomic_load_n(q->cs_active, __ATOMIC_ACQUIRE);
++      if (active_after & 1u)
++         return 0;
++   }
++
++   struct kbase_ioctl_cs_queue_kick kick = {
++      .buffer_gpu_addr = q->ringbuf_gpu_va,
++   };
++   int ret = kbase_ioctl(q->dev->fd, KBASE_IOCTL_CS_QUEUE_KICK, &kick);
++   if (ret != 0)
++      mesa_loge("kbase: CS_QUEUE_KICK(csg=%u csi=%u va=0x%" PRIx64 ") "
++                "failed: %s",
++                q->group_handle, q->csi_index, q->ringbuf_gpu_va,
++                strerror(errno));
++   return ret;
++}
++
++void
++kbase_kmod_csf_queue_get_state(const struct kbase_csf_queue *q,
++                               uint64_t *out_insert, uint64_t *out_extract,
++                               uint32_t *out_active)
++{
++   if (out_insert)
++      *out_insert = q ? q->insert : 0;
++   if (out_extract)
++      *out_extract = q ? __atomic_load_n(q->cs_extract, __ATOMIC_ACQUIRE) : 0;
++   if (out_active)
++      *out_active = q ? __atomic_load_n(q->cs_active, __ATOMIC_ACQUIRE) : 0;
++}
++
++int
++kbase_kmod_csf_event_signal(struct pan_kmod_dev *dev)
++{
++   return kbase_ioctl(dev->fd, KBASE_IOCTL_CS_EVENT_SIGNAL, NULL);
++}
++
++int
++kbase_kmod_kcpu_queue_create(struct pan_kmod_dev *dev, uint8_t *out_id)
++{
++   struct kbase_ioctl_kcpu_queue_new req = {0};
++   int ret = kbase_ioctl(dev->fd, KBASE_IOCTL_KCPU_QUEUE_CREATE, &req);
++   if (ret == 0 && out_id)
++      *out_id = req.id;
++   return ret;
++}
++
++int
++kbase_kmod_kcpu_queue_destroy(struct pan_kmod_dev *dev, uint8_t id)
++{
++   struct kbase_ioctl_kcpu_queue_delete req = {
++      .id = id,
++   };
++   return kbase_ioctl(dev->fd, KBASE_IOCTL_KCPU_QUEUE_DELETE, &req);
++}
++
++int
++kbase_kmod_kcpu_queue_enqueue(struct pan_kmod_dev *dev, uint8_t id,
++                              const void *commands, uint32_t nr_commands)
++{
++   struct kbase_ioctl_kcpu_queue_enqueue req = {
++      .addr = (uint64_t)(uintptr_t)commands,
++      .nr_commands = nr_commands,
++      .id = id,
++   };
++   return kbase_ioctl(dev->fd, KBASE_IOCTL_KCPU_QUEUE_ENQUEUE, &req);
++}
++
+ const struct pan_kmod_ops kbase_kmod_ops = {
+    .dev_create = kbase_kmod_dev_create,
+    .dev_destroy = kbase_kmod_dev_destroy,
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.h b/src/panfrost/lib/kmod/kbase_kmod.h
+index fef0999..4560632 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.h
++++ b/src/panfrost/lib/kmod/kbase_kmod.h
+@@ -13,9 +13,11 @@ extern "C" {
+ #endif
+ 
+ struct drm_panthor_csif_info;
++struct kbase_csf_queue;
+ struct pan_kmod_bo;
+ struct pan_kmod_dev;
+ struct pan_kmod_ops;
++struct pan_kmod_vm;
+ 
+ extern const struct pan_kmod_ops kbase_kmod_ops;
+ 
+@@ -58,6 +60,30 @@ int kbase_kmod_csf_tiler_heap_destroy(struct pan_kmod_dev *dev,
+ bool kbase_kmod_csf_group_has_error(struct pan_kmod_dev *dev,
+                                     uint8_t group_handle);
+ 
++struct kbase_csf_queue *
++kbase_kmod_csf_queue_create(struct pan_kmod_dev *dev, struct pan_kmod_vm *vm,
++                            uint8_t group_handle, uint8_t csi_index,
++                            uint32_t ringbuf_size, uint8_t priority);
++
++void kbase_kmod_csf_queue_destroy(struct kbase_csf_queue *queue);
++
++int kbase_kmod_csf_queue_push(struct kbase_csf_queue *queue,
++                              const uint64_t *instrs, uint32_t instr_count);
++
++int kbase_kmod_csf_queue_kick(struct kbase_csf_queue *queue);
++
++void kbase_kmod_csf_queue_get_state(const struct kbase_csf_queue *queue,
++                                    uint64_t *out_insert,
++                                    uint64_t *out_extract,
++                                    uint32_t *out_active);
++
++int kbase_kmod_csf_event_signal(struct pan_kmod_dev *dev);
++
++int kbase_kmod_kcpu_queue_create(struct pan_kmod_dev *dev, uint8_t *out_id);
++int kbase_kmod_kcpu_queue_destroy(struct pan_kmod_dev *dev, uint8_t id);
++int kbase_kmod_kcpu_queue_enqueue(struct pan_kmod_dev *dev, uint8_t id,
++                                  const void *commands, uint32_t nr_commands);
++
+ #if defined(__cplusplus)
+ } /* extern "C" */
+ #endif
+diff --git a/src/panfrost/lib/kmod/kbase_sync_provider.c b/src/panfrost/lib/kmod/kbase_sync_provider.c
+index ef25e81..4c9c922 100644
+--- a/src/panfrost/lib/kmod/kbase_sync_provider.c
++++ b/src/panfrost/lib/kmod/kbase_sync_provider.c
+@@ -384,19 +384,22 @@ kbase_sync_wait_common(struct util_sync_provider *p, uint32_t *handles,
+          continue;
+       }
+ 
+-      int64_t wait_until = timeout_nsec;
+-      struct timespec ts = {
+-         .tv_sec = (time_t)(wait_until / 1000000000ll),
+-         .tv_nsec = (long)(wait_until % 1000000000ll),
+-      };
+-
+-      int rc = pthread_cond_timedwait(&t->cond, &t->lock, &ts);
+-      if (rc == ETIMEDOUT) {
+-         /* Re-check once on loop exit only if really past timeout. */
+-         if (os_time_get_nano() >= timeout_nsec) {
+-            pthread_mutex_unlock(&t->lock);
+-            errno = ETIME;
+-            return -1;
++      if (timeout_nsec == INT64_MAX) {
++         pthread_cond_wait(&t->cond, &t->lock);
++      } else {
++         struct timespec ts = {
++            .tv_sec = (time_t)(timeout_nsec / 1000000000ll),
++            .tv_nsec = (long)(timeout_nsec % 1000000000ll),
++         };
++
++         int rc = pthread_cond_timedwait(&t->cond, &t->lock, &ts);
++         if (rc == ETIMEDOUT) {
++            /* Re-check once on loop exit only if really past timeout. */
++            if (os_time_get_nano() >= timeout_nsec) {
++               pthread_mutex_unlock(&t->lock);
++               errno = ETIME;
++               return -1;
++            }
+          }
+       }
+    }
+diff --git a/src/panfrost/lib/kmod/pan_kmod.h b/src/panfrost/lib/kmod/pan_kmod.h
+index 79eeb02..736674e 100644
+--- a/src/panfrost/lib/kmod/pan_kmod.h
++++ b/src/panfrost/lib/kmod/pan_kmod.h
+@@ -1078,6 +1078,25 @@ pan_kmod_sync_reset(const struct pan_kmod_dev *dev, const uint32_t *handles,
+    return sync_ops->reset(sync_ops, handles, handle_count);
+ }
+ 
++static inline int
++pan_kmod_sync_signal(const struct pan_kmod_dev *dev, const uint32_t *handles,
++                     uint32_t handle_count)
++{
++   struct util_sync_provider *sync_ops = dev->sync_ops;
++
++   return sync_ops->signal(sync_ops, handles, handle_count);
++}
++
++static inline int
++pan_kmod_sync_timeline_signal(const struct pan_kmod_dev *dev,
++                              const uint32_t *handles, uint64_t *points,
++                              uint32_t handle_count)
++{
++   struct util_sync_provider *sync_ops = dev->sync_ops;
++
++   return sync_ops->timeline_signal(sync_ops, handles, points, handle_count);
++}
++
+ static inline int
+ pan_kmod_sync_fd_to_handle(const struct pan_kmod_dev *dev, int obj_fd,
+                            uint32_t *handle)
