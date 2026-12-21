@@ -18,13 +18,21 @@ done
 load_profile "${PROFILE}"
 MESA_DIR="${WORK_DIR}/mesa"
 
-if [[ ! -d "${MESA_DIR}/.git" ]]; then
+if [[ ! -e "${MESA_DIR}/.git" ]]; then
   log_err "Mesa checkout not found at ${MESA_DIR}. Run ./scripts/fetch-mesa.sh first."
   exit 1
 fi
 
 APPLIED=0
 PATCH_HASH_INPUT=""
+
+TMP_INDEX=""
+if [[ "${CHECK_ONLY}" -eq 1 ]]; then
+  TMP_INDEX="$(mktemp "${TMPDIR:-/tmp}/panvk-patch-check.XXXXXX")"
+  rm -f "${TMP_INDEX}"
+  trap 'rm -f "${TMP_INDEX}"' EXIT
+  GIT_INDEX_FILE="${TMP_INDEX}" git -C "${MESA_DIR}" read-tree HEAD
+fi
 
 for family in ${PATCH_FAMILIES}; do
   family_dir="${REPO_ROOT}/patches/${family}"
@@ -38,8 +46,10 @@ for family in ${PATCH_FAMILIES}; do
   for p in "${patch_files[@]}"; do
     rel="${p#${REPO_ROOT}/}"
     log_info "Checking patch: ${rel}"
-    git -C "${MESA_DIR}" apply --check --whitespace=nowarn "${p}"
-    if [[ "${CHECK_ONLY}" -eq 0 ]]; then
+    if [[ "${CHECK_ONLY}" -eq 1 ]]; then
+      GIT_INDEX_FILE="${TMP_INDEX}" git -C "${MESA_DIR}" apply --cached --whitespace=nowarn "${p}"
+    else
+      git -C "${MESA_DIR}" apply --check --whitespace=nowarn "${p}"
       git -C "${MESA_DIR}" apply --whitespace=nowarn "${p}"
     fi
     PATCH_HASH_INPUT+="$(sha256sum "${p}" | awk '{print $1}') ${rel}"$'\n'
