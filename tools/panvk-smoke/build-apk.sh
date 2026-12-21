@@ -115,7 +115,7 @@ if [[ ! -f "${KEYSTORE}" ]]; then
     -dname "CN=PANVK-G720 Debug, OU=Dev, O=PANVK-G720, C=BR" >/dev/null 2>&1
 fi
 
-APK_PATH="${OUT_DIR}/panvk-g720-smoke-v0.5.1-phase5.apk"
+APK_PATH="${OUT_DIR}/panvk-g720-smoke-v0.5.2-phase6.apk"
 "${APKSIGNER}" sign \
   --ks "${KEYSTORE}" \
   --ks-pass pass:android \
@@ -126,4 +126,4 @@ APK_PATH="${OUT_DIR}/panvk-g720-smoke-v0.5.1-phase5.apk"
 
 "${APKSIGNER}" verify --verbose "${APK_PATH}" | grep -E "Verified using"
 sha256sum "${APK_PATH}" > "${APK_PATH}.sha256"
-log_info "Built signed Phase 5 smoke APK: ${APK_PATH} ($(stat -c%s "${APK_PATH}") bytes)"
+log_info "Built signed Phase 6 smoke APK: ${APK_PATH} ($(stat -c%s "${APK_PATH}") bytes)"

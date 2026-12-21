@@ -1,0 +1,302 @@
+From bf30431ee4dd4422b0b09f9d93dda53710f59a81 Mon Sep 17 00:00:00 2001
+From: Kauan Maffei Kraus <82010698+Kauanmaffeikraus@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 14:52:27 +0000
+Subject: [PATCH] panvk/android: prefer linear swapchain on kbase and match MTK
+ OVL 32x8 AFBC layout
+
+Two-layer fix for garbled live display output on MediaTek MT6899 OVL
+while RenderEngine screenshots decoded cleanly:
+
+1. Override panvk_GetSwapchainGrallocUsage{,2}ANDROID on stock mali_kbase
+   to request public GRALLOC_USAGE_SW_READ_RARELY /
+   GRALLOC1_CONSUMER_USAGE_CPU_READ by default (unless PANVK_WSI_AFBC=1),
+   ensuring clean linear swapchain buffers for vendor HWC/OVL scanout
+   while keeping all offscreen render targets AFBC-compressed.
+
+2. Fix explicit Android 32x8 non-tiled AFBC layout in pan_mod.c /
+   pan_desc.c / vk_android.c / panvk_image.c to honor tile-aligned WSI
+   row pitches even on non-strict imports, use 8-pixel superblock height
+   alignment and 1024-byte body_offset alignment matching MT6899 OVL
+   AFBC_V1_2 hardware, and preserve imported single-plane buffer sizes.
+---
+ src/panfrost/lib/pan_desc.c         | 10 ++---
+ src/panfrost/lib/pan_layout.h       | 10 +++++
+ src/panfrost/lib/pan_mod.c          | 60 +++++++++++++++++++++++--
+ src/panfrost/vulkan/panvk_android.c | 68 +++++++++++++++++++++++++++++
+ src/panfrost/vulkan/panvk_image.c   |  1 +
+ src/vulkan/runtime/vk_android.c     |  3 ++
+ 6 files changed, 144 insertions(+), 8 deletions(-)
+
+diff --git a/src/panfrost/lib/pan_desc.c b/src/panfrost/lib/pan_desc.c
+index 088f1ba..5a7c1a6 100644
+--- a/src/panfrost/lib/pan_desc.c
++++ b/src/panfrost/lib/pan_desc.c
+@@ -286,8 +286,10 @@ get_afbc_att_mem_props(struct pan_image_plane_ref pref, unsigned mip_level,
+                                 : plane->layout.array_stride_B;
+ 
+    *row_stride = slayout->afbc.header.row_stride_B;
+-   *body_offset = pan_afbc_body_offset(PAN_ARCH, image->props.modifier,
+-                                       slayout->afbc.header.surface_size_B);
++   *body_offset = slayout->afbc.body_offset_B
++                     ? slayout->afbc.body_offset_B
++                     : pan_afbc_body_offset(PAN_ARCH, image->props.modifier,
++                                            slayout->afbc.header.surface_size_B);
+    *header = plane->base + slayout->offset_B + (stride_B * layer_or_z_slice);
+ }
+ 
+@@ -869,9 +871,7 @@ GENX(pan_emit_afbc_color_attachment)(const struct pan_attachment_info *att,
+       const struct pan_image_slice_layout *slayout =
+          &plane->layout.slices[iview->first_level];
+ 
+-      cfg.body_size = slayout->afbc.surface_stride_B -
+-                      pan_afbc_body_offset(PAN_ARCH, image->props.modifier,
+-                                           slayout->afbc.header.surface_size_B);
++      cfg.body_size = slayout->afbc.surface_stride_B - body_offset;
+       cfg.chunk_size = 9;
+       cfg.sparse = true;
+ #endif
+diff --git a/src/panfrost/lib/pan_layout.h b/src/panfrost/lib/pan_layout.h
+index 942b8e9..50974ae 100644
+--- a/src/panfrost/lib/pan_layout.h
++++ b/src/panfrost/lib/pan_layout.h
+@@ -41,6 +41,11 @@ struct pan_afbc_image_slice_layout {
+       uint32_t surface_size_B;
+    } header;
+ 
++   /* Explicit byte offset from AFBC header base to payload body. When non-zero,
++    * overrides pan_afbc_body_offset(arch, mod, header.surface_size_B).
++    */
++   uint32_t body_offset_B;
++
+    /* For 3D textures, this is the stride in bytes between AFBC headers of two
+     * consecutive Z slices. For 2D, this is the total size of the 2D level.
+     */
+@@ -142,6 +147,11 @@ struct pan_image_layout_constraints {
+     * and array_size > 1, used as array_stride_B directly. */
+    uint64_t wsi_array_pitch_B;
+ 
++   /* Explicit plane allocation size in bytes for single-plane WSI/AHB imports.
++    * When non-zero, ensures imported AFBC slices cover the full backing buffer.
++    */
++   uint64_t wsi_plane_size_B;
++
+    /* When true, AFBC/AFRC imports are stricter than they were when those
+     * modifiers where introduced. */
+    bool strict;
+diff --git a/src/panfrost/lib/pan_mod.c b/src/panfrost/lib/pan_mod.c
+index 80ae197..942c998 100644
+--- a/src/panfrost/lib/pan_mod.c
++++ b/src/panfrost/lib/pan_mod.c
+@@ -14,6 +14,7 @@
+ #include "pan_props.h"
+ #include "pan_texture.h"
+ 
++#include "util/detect_os.h"
+ #include "util/format/u_format.h"
+ 
+ static bool
+@@ -137,6 +138,19 @@ pan_mod_afbc_init_slice_layout(
+             mesa_loge("WSI pitch not properly aligned");
+             return false;
+          }
++      } else if ((afbc_tile_payload_row_stride_B % afbc_tile_payload_size_B) == 0 &&
++                 width_from_wsi_row_stride >= aligned_extent_px.width) {
++         uint32_t explicit_hdr_stride =
++            pan_afbc_row_stride(props->format, props->modifier,
++                                width_from_wsi_row_stride);
++         if ((explicit_hdr_stride & row_align_mask) == 0) {
++            slayout->afbc.header.row_stride_B = explicit_hdr_stride;
++         } else {
++            slayout->afbc.header.row_stride_B = ALIGN_POT(
++               pan_afbc_row_stride(props->format, props->modifier,
++                                   aligned_extent_px.width),
++               row_align_mask + 1);
++         }
+       } else {
+          /* If this is not a strict import, ignore the WSI row pitch and use
+           * the resource width to get the size. */
+@@ -166,13 +180,53 @@ pan_mod_afbc_init_slice_layout(
+    uint64_t surf_stride_B =
+       body_offset_B + ((uint64_t)surface_stride_sb * afbc_tile_payload_size_B);
+ 
++#if DETECT_OS_ANDROID
++   /* MediaTek/Arm Android display engines (e.g. MT6899 OVL AFBC_V1_2) compute
++    * non-tiled 32x8 AFBC body offsets with superblock height alignment (8 px,
++    * not 16 px) and 1024-byte header alignment:
++    *   tiles = ALIGN(pitch / Bpp, 32) * ALIGN(height, 8) / (32 * 8)
++    *   body_offset = ALIGN(tiles * 16, 1024)
++    * Match that exact layout for explicit Android WSI/AHB imports whenever the
++    * backing DMA-BUF is large enough to hold it.
++    */
++   if (use_explicit_layout &&
++       pan_afbc_superblock_width(props->modifier) == 32 &&
++       !(props->modifier & AFBC_FORMAT_MOD_TILED)) {
++      const unsigned sb_rows =
++         DIV_ROUND_UP(mip_extent_px.height, afbc_tile_extent_px.height);
++      const uint64_t android_sb_count = (uint64_t)row_stride_sb * sb_rows;
++      const uint64_t android_hdr_size_B =
++         android_sb_count * AFBC_HEADER_BYTES_PER_TILE;
++      const uint64_t android_body_offset_B =
++         ALIGN_POT(android_hdr_size_B, 1024u);
++      const uint64_t android_surf_stride_B =
++         android_body_offset_B +
++         (android_sb_count * afbc_tile_payload_size_B);
++
++      if (!layout_constraints->wsi_plane_size_B ||
++          slayout->offset_B + android_surf_stride_B <=
++             layout_constraints->wsi_plane_size_B) {
++         hdr_surf_size_B = android_hdr_size_B;
++         body_offset_B = android_body_offset_B;
++         surf_stride_B = android_surf_stride_B;
++      }
++   }
++#endif
++
++   if (use_explicit_layout && props->array_size == 1 &&
++       mip_extent_px.depth == 1 && slayout->offset_B == 0 &&
++       layout_constraints->wsi_plane_size_B > surf_stride_B) {
++      surf_stride_B = layout_constraints->wsi_plane_size_B;
++   }
++
++   if (hdr_surf_size_B > UINT32_MAX || body_offset_B > UINT32_MAX)
++      return false;
++
+    slayout->afbc.header.surface_size_B = hdr_surf_size_B;
++   slayout->afbc.body_offset_B = body_offset_B;
+    slayout->afbc.surface_stride_B = surf_stride_B;
+    slayout->size_B = surf_stride_B * mip_extent_px.depth;
+ 
+-   if (hdr_surf_size_B > UINT32_MAX)
+-      return false;
+-
+    return true;
+ }
+ 
+diff --git a/src/panfrost/vulkan/panvk_android.c b/src/panfrost/vulkan/panvk_android.c
+index 2534bf8..6220a9c 100644
+--- a/src/panfrost/vulkan/panvk_android.c
++++ b/src/panfrost/vulkan/panvk_android.c
+@@ -6,15 +6,23 @@
+ #include "panvk_android.h"
+ 
+ #include "panvk_device.h"
++#include "panvk_entrypoints.h"
+ #include "panvk_image.h"
+ 
++#include <hardware/gralloc.h>
++#include <hardware/gralloc1.h>
++#include <inttypes.h>
++#include <stdlib.h>
++
+ #include "vndk/hardware_buffer.h"
+ #include "vulkan/vk_android_native_buffer.h"
+ 
+ #include "vk_alloc.h"
+ #include "vk_android.h"
++#include "vk_common_entrypoints.h"
+ #include "vk_device_memory.h"
+ #include "vk_util.h"
++#include "util/log.h"
+ #include "util/u_gralloc/u_gralloc.h"
+ 
+ bool
+@@ -125,6 +133,16 @@ panvk_android_anb_init(struct panvk_device *dev,
+    if (result != VK_SUCCESS)
+       return result;
+ 
++   static bool anb_logged = false;
++   if (!anb_logged) {
++      anb_logged = true;
++      mesa_logi("panvk: ANB swapchain %ux%u fmt=%d mod=0x%" PRIx64
++                " pitch=%" PRIu64 " size=%" PRIu64,
++                create_info->extent.width, create_info->extent.height,
++                (int)create_info->format, (uint64_t)mod_info.drmFormatModifier,
++                (uint64_t)layouts[0].rowPitch, (uint64_t)layouts[0].size);
++   }
++
+    mod_info.pNext = create_info->pNext;
+    const VkExternalMemoryImageCreateInfo external_info = {
+       .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+@@ -400,3 +418,53 @@ panvk_android_allocate_ahb_memory(VkDevice device,
+ 
+    return VK_SUCCESS;
+ }
++
++static bool
++panvk_wsi_afbc_enabled(void)
++{
++   const char *env = getenv("PANVK_WSI_AFBC");
++   return env && env[0] == '1' && env[1] == '\0';
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++panvk_GetSwapchainGrallocUsageANDROID(VkDevice _device, VkFormat format,
++                                      VkImageUsageFlags imageUsage,
++                                      int *grallocUsage)
++{
++   VK_FROM_HANDLE(panvk_device, dev, _device);
++   VkResult result = vk_common_GetSwapchainGrallocUsageANDROID(
++      _device, format, imageUsage, grallocUsage);
++   if (result != VK_SUCCESS)
++      return result;
++
++   /* On Android stock mali_kbase, prefer linear swapchain buffers by default
++    * by adding public GRALLOC_USAGE_SW_READ_RARELY unless PANVK_WSI_AFBC=1 is
++    * requested. This avoids vendor display-engine (HWC/OVL) AFBC layout quirks
++    * while keeping all offscreen render targets fully AFBC-compressed.
++    */
++   if (pan_kmod_dev_is_kbase(dev->kmod.dev) && !panvk_wsi_afbc_enabled())
++      *grallocUsage |= GRALLOC_USAGE_SW_READ_RARELY;
++
++   return VK_SUCCESS;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++panvk_GetSwapchainGrallocUsage2ANDROID(
++   VkDevice _device, VkFormat format, VkImageUsageFlags imageUsage,
++   VkSwapchainImageUsageFlagsANDROID swapchainImageUsage,
++   uint64_t *grallocConsumerUsage, uint64_t *grallocProducerUsage)
++{
++   VK_FROM_HANDLE(panvk_device, dev, _device);
++   VkResult result = vk_common_GetSwapchainGrallocUsage2ANDROID(
++      _device, format, imageUsage, swapchainImageUsage, grallocConsumerUsage,
++      grallocProducerUsage);
++   if (result != VK_SUCCESS)
++      return result;
++
++   if (pan_kmod_dev_is_kbase(dev->kmod.dev) && !panvk_wsi_afbc_enabled() &&
++       !(*grallocProducerUsage & GRALLOC1_PRODUCER_USAGE_PROTECTED)) {
++      *grallocConsumerUsage |= GRALLOC1_CONSUMER_USAGE_CPU_READ;
++   }
++
++   return VK_SUCCESS;
++}
+diff --git a/src/panfrost/vulkan/panvk_image.c b/src/panfrost/vulkan/panvk_image.c
+index 6336402..405c74f 100644
+--- a/src/panfrost/vulkan/panvk_image.c
++++ b/src/panfrost/vulkan/panvk_image.c
+@@ -516,6 +516,7 @@ panvk_image_init_layouts(struct panvk_image *image,
+             .offset_B = explicit_info->pPlaneLayouts[plane].offset,
+             .wsi_row_pitch_B = explicit_info->pPlaneLayouts[plane].rowPitch,
+             .wsi_array_pitch_B = explicit_info->pPlaneLayouts[plane].arrayPitch,
++            .wsi_plane_size_B = explicit_info->pPlaneLayouts[plane].size,
+             .strict = use_strict_import,
+          };
+       }
+diff --git a/src/vulkan/runtime/vk_android.c b/src/vulkan/runtime/vk_android.c
+index e1a285b..3bf8376 100644
+--- a/src/vulkan/runtime/vk_android.c
++++ b/src/vulkan/runtime/vk_android.c
+@@ -186,6 +186,9 @@ vk_gralloc_to_drm_explicit_layout(
+       out_layouts[i].rowPitch = info.strides[i];
+    }
+ 
++   if (info.num_planes == 1 && info.layer_count <= 1 && info.alloc_size > 0)
++      out_layouts[0].size = info.alloc_size;
++
+    /* Compute arrayPitch for multi-layer buffers. The gralloc HAL does not
+     * expose a per-layer stride directly, but we can derive it from the
+     * total allocation size and layer count. Disjoint multi-plane buffers
+-- 
+2.56.1
+
