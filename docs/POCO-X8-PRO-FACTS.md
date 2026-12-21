@@ -77,3 +77,12 @@
   - **Implicação direta para o Mesa PanVK:**
     1. Em `panvk_android.c` (`panvk_android_import_ahb_memory`) e `vk_android.c`, **nunca** assumir `handle->data[0]` — localizar o FD `dma-buf` real (ex.: `fd[1]` / primeiro FD com `lseek(SEEK_END) > 0` compatível com o tamanho do buffer).
     2. Em `pan_kmod_kbase`, `KBASE_IOCTL_MEM_IMPORT(UMM)` retorna um *cookie* com `BASE_MEM_NEED_MMAP` (`0x4000`), exigindo `mmap()` em `/dev/mali0` nesse cookie para materializar CPU/GPU VA (`SAME_VA`) antes do uso pela GPU!
+
+## 6. Display Engine MT6899 (`OVL`) e Swapchain no Android 17 (Fase 6)
+
+- **Loader Vulkan do Android 14–17 (`libvulkan.so` → `swapchain.cpp::getProducerUsage`):** não chama `vkGetSwapchainGrallocUsage2ANDROID` quando `vkGetPhysicalDeviceImageFormatProperties2` existe; em vez disso consulta `VkAndroidHardwareBufferUsageANDROID` via `vkGetPhysicalDeviceImageFormatProperties2`.
+- **Regras de hardware AFBC do OVL MT6899 (`mtk_disp_ovl_exdma.c`):** o display engine exige `AFBC_V1_2` `32×8` com altura alinhada a **8 px** (`ALIGN(height, 8)`) e `body_offset` alinhado a **1024 bytes** (`ALIGN(tiles * 16, 1024)`), enquanto o Mesa padrão usava altura `16 px` e `128 bytes` — causando corrupção cinza na tela física enquanto capturas de tela (compostas pelo RenderEngine GPU) saíam normais.
+- **Solução adotada em `v0.5.3-phase6`:**
+  1. `panvk_android_adjust_ahb_usage()` (em `panvk_GetPhysicalDeviceImageFormatProperties2`) e `panvk_GetSwapchainGrallocUsage{,2}ANDROID` solicitam `AHARDWAREBUFFER_USAGE_CPU_READ_RARELY` (fallback `CPU_WRITE_RARELY`) por padrão no `mali_kbase`, garantindo swapchain **LINEAR (`mod=0x0`)** para o OVL enquanto todos os render targets internos permanecem em AFBC.
+  2. `pan_mod_afbc_init_slice_layout()` e `pan_desc.c` também alinham buffers AFBC `32×8` importados no Android a `8 px` / `1024 bytes` (para `ASurfaceControl` e `PANVK_WSI_AFBC=1`).
+- **KCPU `sync_file` (`mali_kbase`):** `kbase_csf_kcpu_queue_enqueue()` exige `nr_commands == 1` por `ioctl` (retorna `-EINVAL` para comandos em lote); enfileirar `CQS_WAIT_OPERATION` e `FENCE_SIGNAL` em dois `ioctl`s individuais sob `kcpu_lock` produz FDs `sync_file` reais de kernel com zero vazamento (`openFDs delta = 0`).
