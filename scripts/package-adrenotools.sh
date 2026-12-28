@@ -46,7 +46,7 @@ cat > "${STAGE_DIR}/meta.json" <<EOF
 {
   "schemaVersion": 1,
   "name": "${ADPKG_NAME}",
-  "description": "Mesa PanVK (${MESA_REF}, git-${MESA_SHORT}, ${PATCH_COUNT} patches, Async CSF + KCPU sync_file + GPU BC1-BC7) for ${TARGET_DEVICE} / ${TARGET_GPU}",
+  "description": "Mesa PanVK (${MESA_REF}, git-${MESA_SHORT}, ${PATCH_COUNT} patches, DMA-BUF Export + Placed Maps + L2-Warm Async CSF + Android Shader Cache + GPU BC1-BC7) for ${TARGET_DEVICE} / ${TARGET_GPU}",
   "author": "${ADPKG_AUTHOR}",
   "packageVersion": "${PKG_VERSION}",
   "vendor": "${ADPKG_VENDOR}",
@@ -56,6 +56,7 @@ cat > "${STAGE_DIR}/meta.json" <<EOF
 }
 EOF
 
+rm -f "${OUT_DIR}/PanVK-G720-${PROFILE}-"*.zip "${OUT_DIR}/PanVK-G720-${PROFILE}-"*.zip.sha256
 ZIP_NAME="PanVK-G720-${PROFILE}-${PKG_VERSION}.zip"
 ZIP_PATH="${OUT_DIR}/${ZIP_NAME}"
 rm -f "${ZIP_PATH}"

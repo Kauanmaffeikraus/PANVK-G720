@@ -56,14 +56,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         root.setFitsSystemWindows(true);
 
         TextView title = new TextView(this);
-        title.setText("PANVK-G720 Emulator Readiness (Fase 5)");
+        title.setText("PANVK-G720 Perf & Wrapper Suite (Fase 6.1)");
         title.setTextColor(Color.parseColor("#F1F5F9"));
         title.setTextSize(18f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         root.addView(title);
 
         TextView subtitle = new TextView(this);
-        subtitle.setText("Mali-G720 Async CSF + KCPU sync_file + GPU BC1-BC7 + WSI AFBC");
+        subtitle.setText("Mali-G720 DMA-BUF + Placed Maps + L2 Cache + KCPU Wait + ACE-Lite Probe");
         subtitle.setTextColor(Color.parseColor("#94A3B8"));
         subtitle.setTextSize(12f);
         subtitle.setPadding(0, (int) (2 * density), 0, (int) (8 * density));
@@ -121,7 +121,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         outputView.setTextSize(11f);
         outputView.setTextColor(Color.parseColor("#E2E8F0"));
         outputView.setTextIsSelectable(true);
-        outputView.setText("Aguardando SurfaceView para executar suíte Fase 5 (Async CSF + BC1-BC7 + WSI)...");
+        outputView.setText("Aguardando SurfaceView para executar suíte Fase 6.1 (DMA-BUF + Placed + L2 + ACE-Lite)...");
 
         hScroll.addView(outputView);
         vScroll.addView(hScroll);
@@ -177,7 +177,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         final String libDir = getApplicationInfo().nativeLibraryDir;
         final String sourceDir = getApplicationInfo().sourceDir;
         final Surface surface = activeSurface;
-        outputView.setText("Executando suíte Fase 5 PanVK-G720 (Async CSF + BC1-BC7 + Emuladores)...\n");
+        outputView.setText("Executando suíte Fase 6.1 PanVK-G720 (DMA-BUF + Placed Maps + L2 + KCPU + ACE-Lite)...\n");
         new Thread(() -> {
             try {
                 String javaLoadStatus;
@@ -209,7 +209,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         try {
             File dir = getExternalFilesDir(null);
             if (dir == null) dir = getFilesDir();
-            File out = new File(dir, "panvk-g720-smoke-phase5.txt");
+            File out = new File(dir, "panvk-g720-smoke-phase6.txt");
             try (FileOutputStream fos = new FileOutputStream(out)) {
                 fos.write(report.getBytes(StandardCharsets.UTF_8));
             }
@@ -226,7 +226,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
         ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
         if (cm != null) {
-            cm.setPrimaryClip(ClipData.newPlainText("PANVK-G720 Smoke Phase 5", lastReport));
+            cm.setPrimaryClip(ClipData.newPlainText("PANVK-G720 Smoke Phase 6.1", lastReport));
             Toast.makeText(this, "Relatório copiado! Cole no chat.", Toast.LENGTH_SHORT).show();
         }
     }
@@ -238,7 +238,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
         Intent send = new Intent(Intent.ACTION_SEND);
         send.setType("text/plain");
-        send.putExtra(Intent.EXTRA_SUBJECT, "PANVK-G720 Phase 5 Emulator Readiness Test");
+        send.putExtra(Intent.EXTRA_SUBJECT, "PANVK-G720 Phase 6.1 Perf & Wrapper Test");
         send.putExtra(Intent.EXTRA_TEXT, lastReport);
         startActivity(Intent.createChooser(send, "Compartilhar relatório do smoke test"));
     }

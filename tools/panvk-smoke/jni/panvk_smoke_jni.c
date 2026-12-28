@@ -30,6 +30,7 @@
 #include "phase3_gpu_tests.h"
 #include "phase4_wsi_tests.h"
 #include "phase5_emu_tests.h"
+#include "phase6_perf_tests.h"
 
 /* Minimal Android hwvulkan HAL ABI (matching AOSP hardware/hwvulkan.h LP64). */
 struct panvk_hw_module_t;
@@ -190,7 +191,7 @@ append_mesa_logcat(struct log_buf *b)
 
    char line[512];
    int count = 0;
-   while (fgets(line, sizeof(line), fp) && count < 80) {
+   while (fgets(line, sizeof(line), fp) && count < 140) {
       lb_appendf(b, "  %s", line);
       count++;
    }
@@ -292,7 +293,7 @@ Java_dev_panvkg720_smoke_MainActivity_runVulkanSmoke(JNIEnv *env, jobject thiz,
       }
    }
 
-   lb_appendf(&b, "PANVK-G720 Phase 6 Emulator Display Test v0.5.3\n");
+   lb_appendf(&b, "PANVK-G720 Phase 6.1 Perf & Wrapper Test v0.6.0\n");
    lb_appendf(&b, "================================================================\n");
    lb_appendf(&b, "  1. DLOPEN & ANDROID VULKAN HAL (HMI)\n");
    lb_appendf(&b, "================================================================\n");
@@ -1020,9 +1021,28 @@ Java_dev_panvkg720_smoke_MainActivity_runVulkanSmoke(JNIEnv *env, jobject thiz,
    };
    run_phase5_emu_suite(&p5_env);
 
+   struct smoke_phase6_env p6_env = {
+      .create_instance = hal->CreateInstance,
+      .hal_get_inst_proc = hal->GetInstanceProcAddr,
+      .instance = instance,
+      .pdev = pdev,
+      .get_inst_proc = get_inst_proc,
+      .device = device,
+      .queue = queue,
+      .get_dev_proc = p_vkGetDeviceProcAddr,
+      .mem_props = &mem_props,
+      .compute_spv = kSmokeComputeSpv,
+      .compute_spv_bytes = sizeof(kSmokeComputeSpv),
+      .logf = lb_appendf_cb,
+      .log_ctx = &b,
+      .passed = &passed,
+      .failed = &failed,
+   };
+   run_phase6_perf_suite(&p6_env);
+
    /* ====================================================================== */
    lb_appendf(&b, "\n================================================================\n");
-   lb_appendf(&b, "  19. CLEAN TEARDOWN\n");
+   lb_appendf(&b, "  23. CLEAN TEARDOWN\n");
    lb_appendf(&b, "================================================================\n");
 
    p_vkDestroyDevice(device, NULL);
@@ -1039,7 +1059,7 @@ done:
       ANativeWindow_release(native_win);
 
    lb_appendf(&b, "\n================================================================\n");
-   lb_appendf(&b, "  RESULTADO FASE 5: %d PASS / %d FAIL\n", passed, failed);
+   lb_appendf(&b, "  RESULTADO FASE 6.1: %d PASS / %d FAIL\n", passed, failed);
    lb_appendf(&b, "================================================================\n");
 
    append_mesa_logcat(&b);

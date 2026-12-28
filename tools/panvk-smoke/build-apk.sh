@@ -69,6 +69,7 @@ log_info "Compiling libpanvk_smoke_jni.so (arm64-v8a, API ${ANDROID_API_LEVEL}, 
   "${APP_DIR}/jni/phase3_gpu_tests.c" \
   "${APP_DIR}/jni/phase4_wsi_tests.c" \
   "${APP_DIR}/jni/phase5_emu_tests.c" \
+  "${APP_DIR}/jni/phase6_perf_tests.c" \
   -llog -ldl -lm -landroid -lnativewindow
 
 # 2. Bundle libvulkan_panfrost.so right alongside the JNI library
@@ -115,7 +116,8 @@ if [[ ! -f "${KEYSTORE}" ]]; then
     -dname "CN=PANVK-G720 Debug, OU=Dev, O=PANVK-G720, C=BR" >/dev/null 2>&1
 fi
 
-APK_PATH="${OUT_DIR}/panvk-g720-smoke-v0.5.3-phase6.apk"
+rm -f "${OUT_DIR}"/panvk-g720-smoke-*.apk "${OUT_DIR}"/panvk-g720-smoke-*.apk.sha256
+APK_PATH="${OUT_DIR}/panvk-g720-smoke-v${ADPKG_PACKAGE_VERSION}.apk"
 "${APKSIGNER}" sign \
   --ks "${KEYSTORE}" \
   --ks-pass pass:android \
@@ -126,4 +128,4 @@ APK_PATH="${OUT_DIR}/panvk-g720-smoke-v0.5.3-phase6.apk"
 
 "${APKSIGNER}" verify --verbose "${APK_PATH}" | grep -E "Verified using"
 sha256sum "${APK_PATH}" > "${APK_PATH}.sha256"
-log_info "Built signed Phase 6 smoke APK: ${APK_PATH} ($(stat -c%s "${APK_PATH}") bytes)"
+log_info "Built signed Phase 6.1 smoke APK: ${APK_PATH} ($(stat -c%s "${APK_PATH}") bytes)"

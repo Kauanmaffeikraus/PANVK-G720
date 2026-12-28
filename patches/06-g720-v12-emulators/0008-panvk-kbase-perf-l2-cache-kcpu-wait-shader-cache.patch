@@ -1,0 +1,625 @@
+From b13be7924a2b447b3de3f6970da0ec169841790e Mon Sep 17 00:00:00 2001
+From: Kauan Maffei Kraus <82010698+Kauanmaffeikraus@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 03:14:06 +0000
+Subject: [PATCH] panvk/kbase: preserve L2 cache, add async KCPU FENCE_WAIT,
+ Android shader cache, and pool cap
+
+---
+ src/panfrost/lib/kmod/kbase_kmod.c           | 62 +++++++++++++++
+ src/panfrost/lib/kmod/kbase_kmod.h           |  3 +
+ src/panfrost/lib/kmod/kbase_sync_provider.c  | 69 +++++++++++++++-
+ src/panfrost/lib/kmod/kbase_sync_provider.h  |  8 +-
+ src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c | 70 ++++++++++++----
+ src/panfrost/vulkan/panvk_mempool.c          | 34 +++++++-
+ src/panfrost/vulkan/panvk_mempool.h          |  2 +
+ src/panfrost/vulkan/panvk_physical_device.c  |  6 ++
+ src/util/disk_cache_os.c                     | 84 ++++++++++++++++++--
+ 9 files changed, 307 insertions(+), 31 deletions(-)
+
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index 303fb79..387e945 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -2272,6 +2272,68 @@ kbase_kmod_kcpu_export_cqs_fence(struct pan_kmod_dev *dev, uint8_t id,
+    return 0;
+ }
+ 
++int
++kbase_kmod_kcpu_wait_sync_fd(struct pan_kmod_dev *dev, uint8_t id, int sync_fd,
++                             uint64_t cqs_addr, uint64_t cqs_val)
++{
++   if (!dev || sync_fd < 0 || !cqs_addr) {
++      errno = EINVAL;
++      return -1;
++   }
++
++   struct base_fence bf = {
++      .basep = {
++         .fd = sync_fd,
++         .stream_fd = -1,
++      },
++   };
++
++   struct base_kcpu_command cmd_wait;
++   memset(&cmd_wait, 0, sizeof(cmd_wait));
++   cmd_wait.type = BASE_KCPU_COMMAND_TYPE_FENCE_WAIT;
++   cmd_wait.info.fence.fence = (uint64_t)(uintptr_t)&bf;
++
++   if (kbase_kcpu_enqueue_single_retry(dev, id, &cmd_wait) != 0) {
++      int saved_errno = errno;
++      static bool logged_wait_err = false;
++      if (!logged_wait_err) {
++         logged_wait_err = true;
++         mesa_logw("kbase: KCPU FENCE_WAIT enqueue failed: %s (id=%u fd=%d)",
++                   strerror(saved_errno), id, sync_fd);
++      }
++      errno = saved_errno;
++      return -1;
++   }
++
++   struct base_cqs_set_operation_info set_obj;
++   memset(&set_obj, 0, sizeof(set_obj));
++   set_obj.addr = cqs_addr;
++   set_obj.val = cqs_val;
++   set_obj.operation = BASEP_CQS_SET_OPERATION_SET;
++   set_obj.data_type = BASEP_CQS_DATA_TYPE_U64;
++
++   struct base_kcpu_command cmd_set;
++   memset(&cmd_set, 0, sizeof(cmd_set));
++   cmd_set.type = BASE_KCPU_COMMAND_TYPE_CQS_SET_OPERATION;
++   cmd_set.info.cqs_set_operation.objs = (uint64_t)(uintptr_t)&set_obj;
++   cmd_set.info.cqs_set_operation.nr_objs = 1;
++
++   if (kbase_kcpu_enqueue_single_retry(dev, id, &cmd_set) != 0) {
++      int saved_errno = errno;
++      static bool logged_set_err = false;
++      if (!logged_set_err) {
++         logged_set_err = true;
++         mesa_logw("kbase: KCPU CQS_SET_OPERATION enqueue failed: %s "
++                   "(id=%u addr=0x%" PRIx64 ")",
++                   strerror(saved_errno), id, cqs_addr);
++      }
++      errno = saved_errno;
++      return -1;
++   }
++
++   return 0;
++}
++
+ const struct pan_kmod_ops kbase_kmod_ops = {
+    .dev_create = kbase_kmod_dev_create,
+    .dev_destroy = kbase_kmod_dev_destroy,
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.h b/src/panfrost/lib/kmod/kbase_kmod.h
+index 476e172..a6fca79 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.h
++++ b/src/panfrost/lib/kmod/kbase_kmod.h
+@@ -98,6 +98,9 @@ int kbase_kmod_kcpu_export_cqs_fence(struct pan_kmod_dev *dev, uint8_t id,
+                                      const uint64_t *addrs,
+                                      const uint64_t *gt_vals, uint32_t nr_objs,
+                                      int *out_sync_fd);
++int kbase_kmod_kcpu_wait_sync_fd(struct pan_kmod_dev *dev, uint8_t id,
++                                 int sync_fd, uint64_t cqs_addr,
++                                 uint64_t cqs_val);
+ 
+ #if defined(__cplusplus)
+ } /* extern "C" */
+diff --git a/src/panfrost/lib/kmod/kbase_sync_provider.c b/src/panfrost/lib/kmod/kbase_sync_provider.c
+index c6fe098..0c8eee3 100644
+--- a/src/panfrost/lib/kmod/kbase_sync_provider.c
++++ b/src/panfrost/lib/kmod/kbase_sync_provider.c
+@@ -49,6 +49,11 @@ struct kbase_sync_block {
+    bool has_fence_kcpu;
+    uint8_t fence_kcpu_id;
+    pthread_mutex_t kcpu_lock;
++
++   bool has_in_fence_kcpu;
++   uint8_t in_fence_kcpu_id;
++   uint64_t in_fence_seqno;
++   pthread_mutex_t in_kcpu_lock;
+ };
+ 
+ struct kbase_gpu_fence {
+@@ -121,11 +126,17 @@ kbase_sync_block_create(struct pan_kmod_dev *dev, struct pan_kmod_vm *vm,
+       free(blk);
+       return NULL;
+    }
++   if (pthread_mutex_init(&blk->in_kcpu_lock, NULL) != 0) {
++      pthread_mutex_destroy(&blk->kcpu_lock);
++      free(blk);
++      return NULL;
++   }
+ 
+    bool is_csf_event = false;
+    struct pan_kmod_bo *bo =
+       kbase_kmod_bo_alloc_csf_event(dev, vm, 4096, &is_csf_event);
+    if (!bo) {
++      pthread_mutex_destroy(&blk->in_kcpu_lock);
+       pthread_mutex_destroy(&blk->kcpu_lock);
+       free(blk);
+       return NULL;
+@@ -134,6 +145,7 @@ kbase_sync_block_create(struct pan_kmod_dev *dev, struct pan_kmod_vm *vm,
+    void *cpu = pan_kmod_bo_mmap(bo, PROT_READ | PROT_WRITE, MAP_SHARED, NULL);
+    if (cpu == MAP_FAILED) {
+       pan_kmod_bo_put(bo);
++      pthread_mutex_destroy(&blk->in_kcpu_lock);
+       pthread_mutex_destroy(&blk->kcpu_lock);
+       free(blk);
+       return NULL;
+@@ -156,14 +168,20 @@ kbase_sync_block_create(struct pan_kmod_dev *dev, struct pan_kmod_vm *vm,
+          blk->fence_kcpu_id = kcpu_id;
+          blk->has_fence_kcpu = true;
+       }
++      uint8_t in_kcpu_id = 0;
++      if (kbase_kmod_kcpu_queue_create(dev, &in_kcpu_id) == 0) {
++         blk->in_fence_kcpu_id = in_kcpu_id;
++         blk->has_in_fence_kcpu = true;
++      }
+    }
+ 
+    static bool logged_once = false;
+    if (!logged_once) {
+       logged_once = true;
+-      mesa_logi("kbase: async sync block ready (csf_event=%d, fence_kcpu=%d)",
++      mesa_logi("kbase: async sync block ready (csf_event=%d, fence_kcpu=%d, in_kcpu=%d)",
+                 blk->is_csf_event ? 1 : 0,
+-                blk->has_fence_kcpu ? (int)blk->fence_kcpu_id : -1);
++                blk->has_fence_kcpu ? (int)blk->fence_kcpu_id : -1,
++                blk->has_in_fence_kcpu ? (int)blk->in_fence_kcpu_id : -1);
+    }
+ 
+    return blk;
+@@ -189,6 +207,13 @@ kbase_sync_block_destroy_kcpu(struct kbase_sync_block *blk)
+       blk->has_fence_kcpu = false;
+    }
+    pthread_mutex_unlock(&blk->kcpu_lock);
++
++   pthread_mutex_lock(&blk->in_kcpu_lock);
++   if (blk->has_in_fence_kcpu) {
++      (void)kbase_kmod_kcpu_queue_destroy(blk->dev, blk->in_fence_kcpu_id);
++      blk->has_in_fence_kcpu = false;
++   }
++   pthread_mutex_unlock(&blk->in_kcpu_lock);
+ }
+ 
+ void
+@@ -209,6 +234,7 @@ kbase_sync_block_unref(struct kbase_sync_block *blk)
+       blk->sync_bo = NULL;
+    }
+ 
++   pthread_mutex_destroy(&blk->in_kcpu_lock);
+    pthread_mutex_destroy(&blk->kcpu_lock);
+    free(blk);
+ }
+@@ -231,6 +257,45 @@ kbase_sync_block_has_kcpu_fence(const struct kbase_sync_block *blk)
+    return blk && blk->is_csf_event && blk->has_fence_kcpu;
+ }
+ 
++int
++kbase_sync_block_enqueue_sync_fd_wait(struct kbase_sync_block *blk, int sync_fd,
++                                     uint64_t *out_target_seqno)
++{
++   if (!blk || !blk->is_csf_event || sync_fd < 0 || !out_target_seqno) {
++      errno = EINVAL;
++      return -1;
++   }
++
++   pthread_mutex_lock(&blk->in_kcpu_lock);
++   if (!blk->has_in_fence_kcpu) {
++      pthread_mutex_unlock(&blk->in_kcpu_lock);
++      errno = EOPNOTSUPP;
++      return -1;
++   }
++
++   uint64_t target = blk->in_fence_seqno + 1;
++   uint64_t cqs_addr = blk->sync_gpu_va +
++                       (uint64_t)KBASE_SYNC_IN_FENCE_SLOT * KBASE_SYNC_SLOT_STRIDE;
++
++   int ret = kbase_kmod_kcpu_wait_sync_fd(blk->dev, blk->in_fence_kcpu_id,
++                                          sync_fd, cqs_addr, target);
++   if (ret == 0) {
++      blk->in_fence_seqno = target;
++      *out_target_seqno = target;
++      static bool logged_in_wait = false;
++      if (!logged_in_wait) {
++         logged_in_wait = true;
++         mesa_logi("kbase: async KCPU FENCE_WAIT -> GPU SYNC_WAIT64 active "
++                   "(in_kcpu=%u, slot=%u)",
++                   blk->in_fence_kcpu_id, KBASE_SYNC_IN_FENCE_SLOT);
++      }
++   } else if (errno == EINVAL || errno == EOPNOTSUPP) {
++      blk->has_in_fence_kcpu = false;
++   }
++   pthread_mutex_unlock(&blk->in_kcpu_lock);
++   return ret;
++}
++
+ /* =========================================================================
+  * Refcounted GPU completion fence
+  * ========================================================================= */
+diff --git a/src/panfrost/lib/kmod/kbase_sync_provider.h b/src/panfrost/lib/kmod/kbase_sync_provider.h
+index 4d06893..fd28af4 100644
+--- a/src/panfrost/lib/kmod/kbase_sync_provider.h
++++ b/src/panfrost/lib/kmod/kbase_sync_provider.h
+@@ -14,8 +14,9 @@
+ extern "C" {
+ #endif
+ 
+-#define KBASE_SYNC_SLOT_STRIDE 64
+-#define KBASE_MAX_FENCE_DEPS   8
++#define KBASE_SYNC_SLOT_STRIDE   64
++#define KBASE_MAX_FENCE_DEPS     8
++#define KBASE_SYNC_IN_FENCE_SLOT 3
+ 
+ struct pan_kmod_dev;
+ struct pan_kmod_vm;
+@@ -40,6 +41,9 @@ void kbase_sync_block_destroy_kcpu(struct kbase_sync_block *blk);
+ uint8_t *kbase_sync_block_cpu(const struct kbase_sync_block *blk);
+ uint64_t kbase_sync_block_gpu_va(const struct kbase_sync_block *blk);
+ bool kbase_sync_block_has_kcpu_fence(const struct kbase_sync_block *blk);
++int kbase_sync_block_enqueue_sync_fd_wait(struct kbase_sync_block *blk,
++                                         int sync_fd,
++                                         uint64_t *out_target_seqno);
+ 
+ struct kbase_gpu_fence *kbase_gpu_fence_create(void);
+ struct kbase_gpu_fence *kbase_gpu_fence_ref(struct kbase_gpu_fence *fence);
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+index a534bfa..36a4914 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+@@ -627,7 +627,8 @@ kbase_emit_cs_waits(struct panvk_device *dev, struct panvk_gpu_queue *queue,
+ static int
+ kbase_emit_cs_call(struct panvk_device *dev, struct panvk_gpu_queue *queue,
+                    uint32_t subq, uint64_t stream_addr, uint32_t stream_size,
+-                   uint32_t latest_flush, uint64_t *out_target_seqno)
++                   uint32_t latest_flush, bool invalidate_lsc,
++                   uint64_t *out_target_seqno)
+ {
+    const struct drm_panthor_csif_info *csif_info =
+       panthor_kmod_get_csif_props(dev->kmod.dev);
+@@ -654,26 +655,39 @@ kbase_emit_cs_call(struct panvk_device *dev, struct panvk_gpu_queue *queue,
+    uint64_t sync_va = kbase_sync_block_gpu_va(queue->kbase.sync_block) +
+                       (uint64_t)subq * KBASE_SYNC_SLOT_STRIDE;
+ 
++   /* Flush-reduction pre-call cache sync matching mainline panthor: when
++    * latest_flush != 0 and no newer CPU flush occurred, Mali CSF hardware
++    * skips the full L2 flush automatically in 0 cycles.
++    */
+    cs_move32_to(&b, val_lo, latest_flush);
+    cs_flush_caches(&b, MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE,
+                    MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE,
+                    MALI_CS_OTHER_FLUSH_MODE_INVALIDATE, val_lo, cs_defer(0, 0));
+ 
++   /* If this stream waited on an in-GPU dependency while latest_flush may have
++    * been skipped by flush-reduction, invalidate shader-core LSC/OTHER caches
++    * without evicting the shared 2 MiB L2 cache.
++    */
++   if (invalidate_lsc && latest_flush != 0) {
++      cs_move32_to(&b, val_lo, 0);
++      cs_flush_caches(&b, MALI_CS_FLUSH_MODE_NONE,
++                      MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE,
++                      MALI_CS_OTHER_FLUSH_MODE_INVALIDATE, val_lo,
++                      cs_defer(0, 0));
++   }
++
+    cs_move64_to(&b, addr_reg, stream_addr);
+    cs_move32_to(&b, val_lo, stream_size);
+    cs_wait_slots(&b, BITFIELD_BIT(0));
+    cs_call(&b, addr_reg, val_lo);
+ 
+-   /* Wait for all work inside the command stream, then clean/invalidate GPU
+-    * caches before signaling SYSTEM sync64 so CPU readbacks, SurfaceFlinger
+-    * scanout, and cross-queue consumers never observe stale L2/LSC lines.
++   /* Every primary command buffer already runs finish_cs() with
++    * cs_wait_slots(all_mask) + L2/LSC CLEAN (preserving warm L2 lines while
++    * making dirty writes visible to CPU readbacks and SurfaceFlinger scanout).
++    * Wait on all scoreboard slots as a safe guard for non-finish_cs streams
++    * (e.g. init_subqueue) without wiping the 2 MiB L2 cache.
+     */
+    cs_wait_slots(&b, dev->csf.sb.all_mask);
+-   cs_move32_to(&b, val_lo, 0);
+-   cs_flush_caches(&b, MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE,
+-                   MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE,
+-                   MALI_CS_OTHER_FLUSH_MODE_NONE, val_lo, cs_defer(0, 0));
+-   cs_wait_slots(&b, BITFIELD_BIT(0));
+ 
+    cs_move64_to(&b, addr_reg, sync_va);
+    cs_move64_to(&b, val_reg, 1);
+@@ -876,7 +890,7 @@ init_subqueue(struct panvk_gpu_queue *queue, enum panvk_subqueue_id subqueue)
+ 
+       uint64_t targets[PANVK_SUBQUEUE_COUNT] = {0};
+       if (kbase_emit_cs_call(dev, queue, subqueue, stream_addr, stream_size,
+-                             flush_id, &targets[subqueue]) != 0)
++                             flush_id, false, &targets[subqueue]) != 0)
+          return panvk_errorf(dev->vk.physical, VK_ERROR_INITIALIZATION_FAILED,
+                              "Failed to push kbase init CS for subqueue %u",
+                              subqueue);
+@@ -1664,12 +1678,13 @@ kbase_queue_submit(struct panvk_queue_submit *submit,
+    struct panvk_device *dev = submit->dev;
+    struct panvk_gpu_queue *queue = submit->queue;
+    struct kbase_gpu_fence *wait_fence = NULL;
++   bool waited_external = false;
+    VkResult result = VK_SUCCESS;
+ 
+    /* Collect wait semaphore dependencies without stalling CPU for in-flight
+-    * GPU fences (same-queue or cross-queue): those are ordered in hardware
+-    * via CSF SYNC_WAIT64 instructions. External sync_files and future CPU
+-    * timeline waits are waited cleanly in kernel/condvar before pushing CS.
++    * GPU fences (same-queue or cross-queue) or pending external sync_files:
++    * GPU deps order directly via CSF SYNC_WAIT64, and unsignaled external
++    * sync_files offload to KCPU FENCE_WAIT + CQS_SET -> CSF SYNC_WAIT64.
+     */
+    for (uint32_t i = 0; i < vk_submit->wait_count; i++) {
+       const struct vk_sync_wait *wait = &vk_submit->waits[i];
+@@ -1707,6 +1722,29 @@ kbase_queue_submit(struct panvk_queue_submit *submit,
+          }
+ 
+          if (sync_fd >= 0) {
++            waited_external = true;
++            if (sync_wait(sync_fd, 0) == 0) {
++               /* Already signaled: zero wait, zero KCPU overhead. */
++               close(sync_fd);
++               break;
++            }
++
++            uint64_t in_seq = 0;
++            if (kbase_sync_block_enqueue_sync_fd_wait(queue->kbase.sync_block,
++                                                      sync_fd, &in_seq) == 0) {
++               close(sync_fd);
++               if (!wait_fence)
++                  wait_fence = kbase_gpu_fence_create();
++               if (!wait_fence ||
++                   kbase_gpu_fence_add_dep(wait_fence, queue->kbase.sync_block,
++                                           KBASE_SYNC_IN_FENCE_SLOT,
++                                           in_seq) != 0) {
++                  result = panvk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++                  goto out;
++               }
++               break;
++            }
++
+             int sw = sync_wait(sync_fd, 10000);
+             close(sync_fd);
+             if (sw != 0) {
+@@ -1774,9 +1812,11 @@ kbase_queue_submit(struct panvk_queue_submit *submit,
+       }
+ 
+       uint64_t seq = 0;
+-      uint32_t flush_id = waited ? 0 : qs->latest_flush;
++      uint32_t flush_id = waited_external ? 0 : qs->latest_flush;
++      bool invalidate_lsc = waited && !waited_external;
+       if (kbase_emit_cs_call(dev, queue, qs->queue_index, qs->stream_addr,
+-                             qs->stream_size, flush_id, &seq) != 0) {
++                             qs->stream_size, flush_id, invalidate_lsc,
++                             &seq) != 0) {
+          result = vk_queue_set_lost(&queue->vk,
+                                     "kbase ringbuf push failed on subq %u: %m",
+                                     qs->queue_index);
+diff --git a/src/panfrost/vulkan/panvk_mempool.c b/src/panfrost/vulkan/panvk_mempool.c
+index 75b243a..5d5d071 100644
+--- a/src/panfrost/vulkan/panvk_mempool.c
++++ b/src/panfrost/vulkan/panvk_mempool.c
+@@ -10,6 +10,24 @@
+ 
+ #include "kmod/pan_kmod.h"
+ 
++#define PANVK_BO_POOL_MAX_BYTES (16u * 1024u * 1024u)
++
++static void
++panvk_bo_pool_return_list(struct panvk_bo_pool *bo_pool,
++                          struct list_head *src_list)
++{
++   list_for_each_entry_safe(struct panvk_priv_bo, bo, src_list, node) {
++      list_del(&bo->node);
++      size_t sz = pan_kmod_bo_size(bo->bo);
++      if (bo_pool->total_size + sz > PANVK_BO_POOL_MAX_BYTES) {
++         panvk_priv_bo_unref(bo);
++      } else {
++         list_addtail(&bo->node, &bo_pool->free_bos);
++         bo_pool->total_size += sz;
++      }
++   }
++}
++
+ void
+ panvk_bo_pool_cleanup(struct panvk_bo_pool *bo_pool)
+ {
+@@ -18,6 +36,7 @@ panvk_bo_pool_cleanup(struct panvk_bo_pool *bo_pool)
+       list_del(&bo->node);
+       panvk_priv_bo_unref(bo);
+    }
++   bo_pool->total_size = 0;
+ }
+ 
+ /* Knockoff u_upload_mgr. Uploads wherever we left off, allocating new entries
+@@ -47,6 +66,11 @@ panvk_pool_alloc_backing(struct panvk_pool *pool, size_t sz)
+       bo =
+          list_first_entry(&pool->bo_pool->free_bos, struct panvk_priv_bo, node);
+       list_del(&bo->node);
++      size_t picked_sz = pan_kmod_bo_size(bo->bo);
++      pool->bo_pool->total_size =
++         (pool->bo_pool->total_size >= picked_sz)
++            ? (pool->bo_pool->total_size - picked_sz)
++            : 0;
+    } else {
+       if (pool->big_bo_pool) {
+          list_for_each_entry_safe(struct panvk_priv_bo, pooled_bo,
+@@ -56,6 +80,10 @@ panvk_pool_alloc_backing(struct panvk_pool *pool, size_t sz)
+             if (picked_bo_sz >= bo_sz) {
+                bo = pooled_bo;
+                list_del(&bo->node);
++               pool->big_bo_pool->total_size =
++                  (pool->big_bo_pool->total_size >= picked_bo_sz)
++                     ? (pool->big_bo_pool->total_size - picked_bo_sz)
++                     : 0;
+                break;
+             }
+          }
+@@ -217,8 +245,7 @@ void
+ panvk_pool_reset(struct panvk_pool *pool)
+ {
+    if (pool->bo_pool) {
+-      list_splicetail(&pool->bos, &pool->bo_pool->free_bos);
+-      list_inithead(&pool->bos);
++      panvk_bo_pool_return_list(pool->bo_pool, &pool->bos);
+    } else {
+       list_for_each_entry_safe(struct panvk_priv_bo, bo, &pool->bos, node) {
+          list_del(&bo->node);
+@@ -227,8 +254,7 @@ panvk_pool_reset(struct panvk_pool *pool)
+    }
+ 
+    if (pool->big_bo_pool) {
+-      list_splicetail(&pool->big_bos, &pool->big_bo_pool->free_bos);
+-      list_inithead(&pool->big_bos);
++      panvk_bo_pool_return_list(pool->big_bo_pool, &pool->big_bos);
+    } else {
+       list_for_each_entry_safe(struct panvk_priv_bo, bo, &pool->big_bos, node) {
+          list_del(&bo->node);
+diff --git a/src/panfrost/vulkan/panvk_mempool.h b/src/panfrost/vulkan/panvk_mempool.h
+index 0e7a6ce..47303bc 100644
+--- a/src/panfrost/vulkan/panvk_mempool.h
++++ b/src/panfrost/vulkan/panvk_mempool.h
+@@ -16,12 +16,14 @@
+ 
+ struct panvk_bo_pool {
+    struct list_head free_bos;
++   size_t total_size;
+ };
+ 
+ static inline void
+ panvk_bo_pool_init(struct panvk_bo_pool *bo_pool)
+ {
+    list_inithead(&bo_pool->free_bos);
++   bo_pool->total_size = 0;
+ }
+ 
+ void panvk_bo_pool_cleanup(struct panvk_bo_pool *bo_pool);
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index 8528529..cb98320 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -174,6 +174,12 @@ init_shader_caches(struct panvk_physical_device *device,
+ 
+    const uint64_t driver_flags = pan_get_compiler_flags(pan_arch(gpu_id));
+    device->vk.disk_cache = disk_cache_create(renderer, timestamp, driver_flags);
++   static bool logged_cache = false;
++   if (!logged_cache) {
++      logged_cache = true;
++      mesa_logi("panvk: shader disk cache %s",
++                device->vk.disk_cache ? "enabled" : "disabled");
++   }
+ #endif
+ }
+ 
+diff --git a/src/util/disk_cache_os.c b/src/util/disk_cache_os.c
+index 15b6a81..ed960ce 100644
+--- a/src/util/disk_cache_os.c
++++ b/src/util/disk_cache_os.c
+@@ -967,6 +967,66 @@ disk_cache_write_item_to_disk(struct disk_cache_put_job *dc_job,
+  * If the mkdir param is set we create the directory if it doesn't already
+  * exist, if it does not exist and the param is false NULL will be returned.
+  */
++#if DETECT_OS_ANDROID
++static char *
++android_get_app_cache_dir(void *mem_ctx)
++{
++   char cmdline[256] = {0};
++   int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
++   if (fd >= 0) {
++      ssize_t n = read(fd, cmdline, sizeof(cmdline) - 1);
++      close(fd);
++      if (n > 0) {
++         cmdline[n] = '\0';
++         char *colon = strchr(cmdline, ':');
++         if (colon)
++            *colon = '\0';
++
++         bool valid_pkg = false;
++         bool has_dot = false;
++         size_t len = strlen(cmdline);
++         if (len >= 3 && len < 200) {
++            valid_pkg = true;
++            for (size_t i = 0; i < len; i++) {
++               char c = cmdline[i];
++               if (c == '.') {
++                  has_dot = true;
++                  if (i > 0 && cmdline[i - 1] == '.') {
++                     valid_pkg = false;
++                     break;
++                  }
++               } else if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++                            (c >= '0' && c <= '9') || c == '_' || c == '-')) {
++                  valid_pkg = false;
++                  break;
++               }
++            }
++         }
++
++         if (valid_pkg && has_dot) {
++            unsigned user_id = (unsigned)(getuid() / 100000u);
++            static const char *const roots[] = {
++               "/data/user",
++               "/data/user_de",
++            };
++            for (unsigned i = 0; i < ARRAY_SIZE(roots); i++) {
++               char *cand = ralloc_asprintf(mem_ctx, "%s/%u/%s/cache",
++                                            roots[i], user_id, cmdline);
++               if (cand && access(cand, W_OK | X_OK) == 0)
++                  return cand;
++            }
++         }
++      }
++   }
++
++   const char *tmpdir = os_get_option_secure("TMPDIR");
++   if (tmpdir && tmpdir[0] == '/' && access(tmpdir, W_OK | X_OK) == 0)
++      return ralloc_strdup(mem_ctx, tmpdir);
++
++   return NULL;
++}
++#endif
++
+ const char *
+ disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
+                               const char *driver_id,
+@@ -1028,6 +1088,18 @@ disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
+       }
+    }
+ 
++#if DETECT_OS_ANDROID
++   if (!path) {
++      char *android_cache = android_get_app_cache_dir(mem_ctx);
++      if (android_cache) {
++         path = concatenate_and_mkdir(mem_ctx, android_cache, cache_dir_name,
++                                      mkdir);
++         if (!path)
++            return NULL;
++      }
++   }
++#endif
++
+    if (!path) {
+       char *buf;
+       size_t buf_size;
+@@ -1083,15 +1155,11 @@ disk_cache_enabled()
+    if (!__normal_user())
+       return false;
+ 
+-   /* At user request, disable shader cache entirely.
+-    * Disk cache is not enabled by default for android, for most
+-    * applications the EGL layer uses EGL_ANDROID_blob_cache to manage
+-    * the cache itself, however those that wish to use the cache directly
+-    * can set `mesa.shader.cache.disable=false` property.
+-    * Don't forget to also set the shader cache path to something readable
+-    * and writable by the application via `mesa.shader.cache.dir`.
++   /* On Android, enable the shader cache by default when a writable
++    * app-private cache directory is discovered (still opt-out via
++    * MESA_SHADER_CACHE_DISABLE=1).
+     */
+-#if defined(SHADER_CACHE_DISABLE_BY_DEFAULT) || DETECT_OS_ANDROID
++#if defined(SHADER_CACHE_DISABLE_BY_DEFAULT)
+    bool disable_by_default = true;
+ #else
+    bool disable_by_default = false;
+-- 
+2.56.1
+
